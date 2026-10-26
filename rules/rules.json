@@ -601,9 +601,11 @@
     },
     "org.filezilla-project.filezilla": {
       "downloadPage": "https://filezilla-project.org/download.php?type=client",
-      "note": "The download page hides versions from scripts, so this can't be checked automatically.",
+      "note": "filezilla-project.org returns 403 to scripts and Homebrew has no cask, so the version is read from Arch Linux's package metadata, which tracks upstream releases (same number as the macOS build, but it can lag a few days). No direct download link is available. Checked 2026-10-26.",
       "source": {
-        "kind": "none"
+        "kind": "json",
+        "url": "https://archlinux.org/packages/extra/x86_64/filezilla/json/",
+        "versionPath": "pkgver"
       }
     },
     "org.gimp.gimp": {
