@@ -1,13 +1,17 @@
+import Combine
 import SwiftUI
 import UppdateraCore
 
 struct ContentView: View {
     @Environment(AppModel.self) private var model
     @State private var section: SidebarSection? = .updates
-    @State private var selection: String?
+    @State private var selection: Set<String> = []
     @State private var showInspector = false
+    @State private var openedInspectorOnce = false
     @State private var search = ""
     @State private var showOnboarding = !UserDefaults.standard.bool(forKey: "onboarded")
+    /// Ticks so "Checked 5 minutes ago" doesn't freeze.
+    @State private var now = Date()
 
     var body: some View {
         NavigationSplitView {
@@ -28,25 +32,21 @@ struct ContentView: View {
         } detail: {
             MainList(section: section ?? .updates, selection: $selection, search: search)
                 .frame(minWidth: 380)
+                .safeAreaInset(edge: .top, spacing: 0) { Banners() }
                 .navigationTitle((section ?? .updates).title)
-                .navigationSubtitle(model.summary)
+                .navigationSubtitle(model.summary(now: now))
                 .inspector(isPresented: $showInspector) {
-                    Group {
-                        if let id = selection, let row = model.rows.first(where: { $0.id == id }) {
-                            AppDetail(row: row)
-                        } else {
-                            ContentUnavailableView("Select an application", systemImage: "app.dashed",
-                                                   description: Text("See what's in its update and how Uppdatera found it."))
-                        }
-                    }
-                    .inspectorColumnWidth(min: 300, ideal: 380, max: 560)
+                    Inspector(selection: selection)
+                        .inspectorColumnWidth(min: 300, ideal: 380, max: 560)
                 }
         }
-        .searchable(text: $search, placement: .toolbar)
-        .onChange(of: selection) { _, id in
-            if let id, model.rows.contains(where: { $0.id == id }) { showInspector = true }
+        .searchable(text: $search, placement: .toolbar, prompt: "Search apps and packages")
+        .onReceive(Timer.publish(every: 30, on: .main, in: .common).autoconnect()) { now = $0 }
+        .onChange(of: selection) { _, ids in
+            // Open the inspector the first time something is picked; after that it stays how you left it.
+            if !ids.isEmpty, !openedInspectorOnce { showInspector = true; openedInspectorOnce = true }
         }
-        .onChange(of: section) { _, _ in selection = nil }
+        .onChange(of: section) { _, _ in selection = [] }
         .sheet(isPresented: $showOnboarding) { OnboardingView() }
         .sheet(item: Binding(get: { model.checkLogFor.flatMap { id in model.rows.first { $0.id == id } } },
                              set: { model.checkLogFor = $0?.id })) { row in
@@ -57,18 +57,102 @@ struct ContentView: View {
         }
         .toolbar {
             ToolbarItemGroup {
-                if !model.queue.isEmpty {
-                    Button("Cancel Update All", systemImage: "xmark.circle") { model.cancelQueue() }
+                if model.isChecking {
+                    ProgressView(value: Double(model.checked), total: Double(max(model.toCheck, 1)))
+                        .progressViewStyle(.circular).controlSize(.small)
+                        .help("Checking \(model.checked) of \(model.toCheck)")
+                } else {
+                    Button("Check for Updates", systemImage: "arrow.clockwise") { model.checkNow() }
+                        .help("Check for updates now (⌘R)")
                 }
-                Button("Update All", systemImage: "arrow.down.circle.fill") { model.updateAll() }
-                    .disabled(model.badgeCount == 0 || !model.queue.isEmpty)
-                    .help("Install every update (\(model.updateAllScope.label.lowercased()))")
-                Button("Check for Updates", systemImage: "arrow.clockwise") { model.checkNow() }
-                    .disabled(model.isChecking)
-                    .help("Check for updates now")
-                Button("Details", systemImage: "sidebar.right") { showInspector.toggle() }
-                    .help("Show or hide the details pane")
+                if !model.queue.isEmpty {
+                    Button("Stop Updating", systemImage: "stop.circle") { model.cancelQueue() }
+                        .help("Finish the current update, then stop")
+                }
+                UpdateAllButton()
+                Button(showInspector ? "Hide Inspector" : "Show Inspector", systemImage: "sidebar.right") { showInspector.toggle() }
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    .help(showInspector ? "Hide Inspector" : "Show Inspector")
             }
+        }
+    }
+}
+
+/// The window's one primary action, labelled with what it will do.
+struct UpdateAllButton: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let pending = model.pendingIDs().count
+        Button {
+            model.updateAll()
+        } label: {
+            Label(pending > 0 ? "Update All (\(pending))" : "Update All", systemImage: "arrow.down.circle.fill")
+                .labelStyle(.titleAndIcon)
+        }
+        .buttonStyle(.borderedProminent)
+        .disabled(pending == 0)
+        .help(pending == 0 ? "Nothing to update" : "Install \(pending == 1 ? "1 update" : "\(pending) updates") one at a time (⇧⌘U)")
+    }
+}
+
+/// Things worth knowing that aren't rows: a broken rules file, how the last Update All went.
+struct Banners: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if let summary = model.batchSummary {
+                banner(summary, symbol: summary.contains("attention") ? "exclamationmark.triangle.fill" : "checkmark.circle.fill",
+                       tint: summary.contains("attention") ? .orange : .green) { model.batchSummary = nil }
+            }
+            if let problem = model.rulesProblem {
+                banner(problem, symbol: "exclamationmark.triangle.fill", tint: .orange) { model.rulesProblem = nil }
+            }
+        }
+        .animation(.snappy, value: model.batchSummary)
+    }
+
+    private func banner(_ text: String, symbol: String, tint: Color, dismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: symbol).foregroundStyle(tint)
+            Text(text).font(.callout).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
+            Button("Dismiss", systemImage: "xmark", action: dismiss)
+                .labelStyle(.iconOnly).buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 14).padding(.vertical, 8)
+        .background(.bar)
+        .overlay(alignment: .bottom) { Divider() }
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+}
+
+/// One app, one package, or a count with an action for several.
+struct Inspector: View {
+    @Environment(AppModel.self) private var model
+    let selection: Set<String>
+
+    var body: some View {
+        if selection.count > 1 {
+            let rows = model.rows.filter { selection.contains($0.id) && $0.status.update != nil }
+            let pkgs = model.visiblePackages.filter { selection.contains($0.id) }
+            ContentUnavailableView {
+                Label("\(selection.count) Selected", systemImage: "square.stack")
+            } description: {
+                Text(rows.count + pkgs.count == 0 ? "None of these have an update." : "")
+            } actions: {
+                if rows.count + pkgs.count > 0 {
+                    Button("Update \(rows.count + pkgs.count)") { model.enqueue(rows.map(\.id) + pkgs.map(\.id)) }
+                        .buttonStyle(.borderedProminent)
+                }
+            }
+        } else if let id = selection.first, let row = model.rows.first(where: { $0.id == id }) {
+            AppDetail(row: row)
+        } else if let id = selection.first, let package = model.packages.first(where: { $0.id == id }) {
+            PackageDetail(package: package)
+        } else {
+            ContentUnavailableView("No Selection", systemImage: "app.dashed",
+                                   description: Text("Select an app to see what's in its update and how Uppdatera found it."))
         }
     }
 }
@@ -89,11 +173,11 @@ struct SidebarRow: View {
 struct MainList: View {
     @Environment(AppModel.self) private var model
     let section: SidebarSection
-    @Binding var selection: String?
+    @Binding var selection: Set<String>
     let search: String
 
-    private func matches(_ text: String) -> Bool {
-        search.isEmpty || text.localizedCaseInsensitiveContains(search)
+    private func matches(_ texts: String...) -> Bool {
+        search.isEmpty || texts.contains { $0.localizedCaseInsensitiveContains(search) }
     }
 
     var body: some View {
@@ -105,55 +189,81 @@ struct MainList: View {
         }
     }
 
+    /// Return updates what's selected, like the default button of a dialog.
+    private func updateSelection() -> KeyPress.Result {
+        let ids = selection.filter { id in
+            model.rows.contains { $0.id == id && $0.status.update != nil } || model.visiblePackages.contains { $0.id == id }
+        }
+        guard !ids.isEmpty else { return .ignored }
+        model.enqueue(Array(ids))
+        return .handled
+    }
+
     private var updatesList: some View {
-        let apps = model.updates.filter { matches($0.app.name) }
-        let packages = model.checkPackages ? model.visiblePackages.filter { matches($0.name) } : []
+        let apps = model.updates.filter { matches($0.app.name, $0.app.bundleID) }
+        let packages = model.checkPackages ? model.visiblePackages.filter { matches($0.name, $0.manager.label) } : []
         return Group {
             if apps.isEmpty && packages.isEmpty {
-                if model.isChecking {
+                if !search.isEmpty {
+                    ContentUnavailableView.search(text: search)
+                } else if model.isChecking {
                     ContentUnavailableView {
-                        Label("Checking for updates", systemImage: "arrow.triangle.2.circlepath")
+                        Label("Checking for Updates", systemImage: "arrow.triangle.2.circlepath")
                     } description: {
                         ProgressView(value: Double(model.checked), total: Double(max(model.toCheck, 1))).frame(width: 200)
+                        Text("\(model.checked) of \(model.toCheck) apps")
                     }
                 } else {
-                    ContentUnavailableView("Everything is up to date", systemImage: "checkmark.circle")
+                    ContentUnavailableView {
+                        Label("Up to Date", systemImage: "checkmark.circle")
+                    } description: {
+                        Text("Every app Uppdatera can check is on its newest version.")
+                    } actions: {
+                        Button("Check Again") { model.checkNow() }
+                    }
                 }
             } else {
                 List(selection: $selection) {
-                    if let problem = model.rulesProblem {
-                        Label(problem, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
-                    }
                     if !apps.isEmpty {
                         Section {
                             ForEach(apps) { row in
                                 AppRowView(row: row).tag(row.id).contextMenu { AppActions(row: row) }
                             }
                         } header: {
-                            SectionHeader(title: "Applications", action: "Update All Apps") { model.updateAll(.applications) }
+                            SectionHeader(title: "Apps", count: apps.count, action: packages.isEmpty ? nil : "Update Apps") { model.updateAll(.applications) }
                         }
                     }
                     if !packages.isEmpty {
                         Section {
                             ForEach(packages) { PackageRowView(package: $0).tag($0.id) }
                         } header: {
-                            SectionHeader(title: "Packages", action: "Update All Packages") { model.updateAll(.packages) }
+                            SectionHeader(title: "Packages", count: packages.count, action: apps.isEmpty ? nil : "Update Packages") { model.updateAll(.packages) }
                         }
                     }
                 }
+                .animation(.snappy, value: apps.map(\.id) + packages.map(\.id))
+                .onKeyPress(.return) { updateSelection() }
             }
         }
     }
 
     private var appsList: some View {
-        let rows = model.rows(for: section).filter { matches($0.app.name) || matches($0.app.bundleID) }
+        let rows = model.rows(for: section).filter { matches($0.app.name, $0.app.bundleID) }
+            .sorted { $0.app.name.localizedStandardCompare($1.app.name) == .orderedAscending }
         return Group {
             if rows.isEmpty {
-                switch section {
-                case .pinned: ContentUnavailableView("No applications are pinned or held", systemImage: "pin.slash")
-                case .ignored: ContentUnavailableView("No applications are ignored", systemImage: "bell")
-                case .noSource: ContentUnavailableView("Every application has an update source", systemImage: "checkmark.circle")
-                default: ContentUnavailableView.search
+                if !search.isEmpty {
+                    ContentUnavailableView.search(text: search)
+                } else {
+                    switch section {
+                    case .pinned: ContentUnavailableView("No Pinned Apps", systemImage: "pin.slash",
+                                                         description: Text("Pin an app to keep it at its current version."))
+                    case .ignored: ContentUnavailableView("No Ignored Apps", systemImage: "bell.slash",
+                                                          description: Text("Apps you ignore are never checked or mentioned."))
+                    case .noSource: ContentUnavailableView("Every App Has a Source", systemImage: "checkmark.circle")
+                    default: ContentUnavailableView("No Apps Found", systemImage: "square.grid.2x2",
+                                                    description: Text("Uppdatera looks in /Applications and ~/Applications."))
+                    }
                 }
             } else {
                 List(selection: $selection) {
@@ -161,23 +271,50 @@ struct MainList: View {
                         Label("Uppdatera doesn't know where these apps publish new versions. A rule fixes that: right-click an app and choose Report a Problem to ask for one.",
                               systemImage: "info.circle")
                             .font(.caption).foregroundStyle(.secondary)
+                            .selectionDisabled()
                     }
-                    ForEach(rows) { row in
-                        AppRowView(row: row, showsStatus: true).tag(row.id).contextMenu { AppActions(row: row) }
+                    if section == .applications {
+                        // Grouped by what needs you, so 150 apps read at a glance.
+                        let groups: [(String, [AppRow])] = [
+                            ("Updates Available", rows.filter { $0.status.update != nil }),
+                            ("Couldn't Check", rows.filter { if case .failed = $0.status { true } else { false } }),
+                            ("Checking", rows.filter { $0.status == .pending }),
+                            ("Up to Date", rows.filter { if case .upToDate = $0.status { true } else { false } }),
+                            ("No Update Source", rows.filter { if case .unknown = $0.status { true } else { false } }),
+                            ("Not Checked", rows.filter { if case .excluded = $0.status { true } else { false } }),
+                        ]
+                        ForEach(groups.filter { !$0.1.isEmpty }, id: \.0) { title, items in
+                            Section {
+                                ForEach(items) { row in
+                                    AppRowView(row: row, showsStatus: true).tag(row.id).contextMenu { AppActions(row: row) }
+                                }
+                            } header: {
+                                SectionHeader(title: title, count: items.count, action: nil) {}
+                            }
+                        }
+                    } else {
+                        ForEach(rows) { row in
+                            AppRowView(row: row, showsStatus: true).tag(row.id).contextMenu { AppActions(row: row) }
+                        }
                     }
                 }
+                .onKeyPress(.return) { updateSelection() }
             }
         }
     }
 
     private var packagesList: some View {
-        let packages = model.visiblePackages.filter { matches($0.name) }
+        let packages = model.visiblePackages.filter { matches($0.name, $0.manager.label) }
         return Group {
             if !model.checkPackages {
-                ContentUnavailableView("Package checks are off", systemImage: "shippingbox", description: Text("Turn them on in Settings."))
+                ContentUnavailableView("Package Checks Are Off", systemImage: "shippingbox", description: Text("Turn them on in Settings."))
             } else if packages.isEmpty && model.packageProblems.isEmpty {
-                ContentUnavailableView(model.isChecking ? "Checking packages" : "All packages are up to date", systemImage: "shippingbox",
-                                       description: Text(model.packageManagers.isEmpty ? "" : "Checked " + model.packageManagers.map(\.label).joined(separator: ", ")))
+                if !search.isEmpty {
+                    ContentUnavailableView.search(text: search)
+                } else {
+                    ContentUnavailableView(model.isChecking ? "Checking Packages" : "Packages Up to Date", systemImage: "shippingbox",
+                                           description: Text(model.packageManagers.isEmpty ? "" : "Checked " + model.packageManagers.map(\.label).joined(separator: ", ")))
+                }
             } else {
                 List(selection: $selection) {
                     ForEach(PackageManager.allCases) { manager in
@@ -186,14 +323,16 @@ struct MainList: View {
                             Section {
                                 if let problem = model.packageProblems[manager] {
                                     Label(problem, systemImage: "exclamationmark.triangle").foregroundStyle(.orange).font(.caption)
+                                        .selectionDisabled()
                                 }
                                 ForEach(items) { PackageRowView(package: $0).tag($0.id) }
                             } header: {
-                                SectionHeader(title: manager.label, action: nil) {}
+                                SectionHeader(title: manager.label, count: items.count, action: nil) {}
                             }
                         }
                     }
                 }
+                .onKeyPress(.return) { updateSelection() }
             }
         }
     }
@@ -201,21 +340,21 @@ struct MainList: View {
 
 struct SectionHeader: View {
     let title: String
+    var count: Int? = nil
     let action: String?
     let perform: () -> Void
 
     var body: some View {
         HStack {
-            Text(title).font(.headline).foregroundStyle(.secondary)
+            Text(title)
+            if let count { Text("\(count)").foregroundStyle(.tertiary).monospacedDigit() }
             Spacer()
             if let action {
                 Button(action, action: perform)
-                    .buttonStyle(.plain)
-                    .font(.headline)
-                    .foregroundStyle(.tint)
+                    .buttonStyle(.borderless)
+                    .controlSize(.small)
             }
         }
-        .padding(.vertical, 4)
     }
 }
 
@@ -223,10 +362,12 @@ struct SectionHeader: View {
 
 struct AppIcon: View {
     let url: URL
+    @ScaledMetric(relativeTo: .body) private var size = 36
     var body: some View {
         Image(nsImage: NSWorkspace.shared.icon(forFile: url.path))
             .resizable()
-            .frame(width: 36, height: 36)
+            .frame(width: size, height: size)
+            .accessibilityHidden(true)
     }
 }
 
@@ -250,21 +391,18 @@ func versionLine(_ from: String, _ to: String?) -> some View {
     .lineLimit(1)
 }
 
+/// The row's action, a native button: it stays legible on a selected row and follows Increase Contrast.
 struct UpdatePill: View {
     let title: String
+    var accessibilityName: String? = nil
     let action: () -> Void
     var body: some View {
-        Button(action: action) {
-            Text(title.uppercased())
-                .font(.system(size: 11, weight: .bold))
-                .kerning(0.6)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 5)
-                .foregroundStyle(.white)
-                .background(Capsule().fill(.tint))
-                .fixedSize()
-        }
-        .buttonStyle(.plain)
+        Button(title, action: action)
+            .buttonStyle(.bordered)
+            .buttonBorderShape(.capsule)
+            .controlSize(.small)
+            .fixedSize()
+            .accessibilityLabel(accessibilityName.map { "\(title) \($0)" } ?? title)
     }
 }
 
@@ -300,22 +438,56 @@ struct AppRowView: View {
         HStack(spacing: 12) {
             AppIcon(url: row.app.path)
             VStack(alignment: .leading, spacing: 3) {
-                Text(row.app.name).font(.system(size: 14, weight: .medium)).lineLimit(1)
-                versionLine(row.app.displayVersion, row.status.update?.version).font(.system(size: 12)).monospacedDigit()
-                    .help(row.status.update.map { "\(row.app.displayVersion) → \($0.version)" } ?? row.app.displayVersion)
+                Text(row.app.name).font(.body.weight(.medium)).lineLimit(1)
+                HStack(spacing: 6) {
+                    versionLine(row.app.displayVersion, row.status.update?.version).font(.subheadline).monospacedDigit()
+                        .help(row.status.update.map { "\(row.app.displayVersion) → \($0.version)" } ?? row.app.displayVersion)
+                    if isMajor {
+                        Text("Major").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 5).padding(.vertical, 1)
+                            .overlay(Capsule().strokeBorder(.tertiary))
+                            .help("A new major version: expect bigger changes, and check that it's still free for you")
+                    }
+                    if let published = row.status.update?.published {
+                        Text(published, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
             }
             Spacer(minLength: 8)
             trailing
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(accessibilityText)
+        .accessibilityAction(named: "Update") { model.install(row) }
+    }
+
+    private var isMajor: Bool {
+        guard let new = row.status.update.flatMap({ AppVersion($0.version) }), let old = AppVersion(row.app.displayVersion) else { return false }
+        return new.major > old.major && !old.looksIncomparable(with: new)
+    }
+
+    private var accessibilityText: String {
+        var text = row.app.name + ", version " + row.app.displayVersion
+        if let update = row.status.update { text += ", update to \(update.version) available" }
+        if let state = model.installing[row.id] { text += ", \(state.stage)" }
+        if model.failures[row.id] != nil { text += ", update failed" }
+        return text
     }
 
     @ViewBuilder private var trailing: some View {
         if let state = model.installing[row.id] {
             InstallProgress(state: state)
-        } else if model.failures[row.id] != nil {
-            Label("Failed", systemImage: "exclamationmark.triangle.fill").font(.caption).foregroundStyle(.red)
-                .help("The update failed. Select the app to see why.")
+        } else if let failure = model.failures[row.id] {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                    .help(failure.message)
+                    .accessibilityLabel("Failed: \(failure.message)")
+                if row.status.update != nil {
+                    UpdatePill(title: "Try Again", accessibilityName: row.app.name) { model.install(row) }
+                }
+            }
         } else if let reason = model.suppression(for: row) {
             Text(reason).font(.caption).foregroundStyle(.secondary)
         } else if let update = row.status.update {
@@ -328,7 +500,8 @@ struct AppRowView: View {
                 if model.queue.contains(row.id) {
                     Text("Queued").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    UpdatePill(title: "Update") { model.install(row) }
+                    UpdatePill(title: "Update", accessibilityName: row.app.name) { model.install(row) }
+                        .help(update.source == .appStore || row.app.isAppStore ? "Updates through the App Store" : "Download, check its signature and install")
                 }
             }
         } else if showsStatus {
@@ -339,7 +512,7 @@ struct AppRowView: View {
     @ViewBuilder private var statusText: some View {
         switch row.status {
         case .pending: Text("Checking…")
-        case .upToDate: Text("Up to date")
+        case .upToDate: Label("Up to date", systemImage: "checkmark").labelStyle(.titleOnly)
         case let .unknown(why), let .excluded(why), let .failed(why): Text(why).help(why)
         case .updateAvailable: EmptyView()
         }
@@ -352,6 +525,7 @@ struct InstallProgress: View {
         HStack(spacing: 6) {
             if let f = state.fraction, f > 0 {
                 ProgressView(value: f).frame(width: 60)
+                Text(f, format: .percent.precision(.fractionLength(0))).font(.caption).monospacedDigit().foregroundStyle(.secondary)
             } else {
                 ProgressView().controlSize(.small)
             }
@@ -374,20 +548,20 @@ struct AppActions: View {
         Divider()
         Button(pref.pinned ? "Unpin" : "Pin at Current Version") { model.updatePreference(id) { $0.pinned.toggle() } }
         if let major = AppVersion(row.app.displayVersion)?.major {
-            Button(pref.heldMajor != nil ? "Release Major Version Hold" : "Hold at Current Major Version (\(major).x)") {
+            Button(pref.heldMajor.map { "Stop Holding at \($0).x" } ?? "Hold at \(major).x") {
                 model.updatePreference(id) { $0.heldMajor = $0.heldMajor == nil ? major : nil }
             }
         }
-        Button(pref.ignored ? "Stop Ignoring" : "Ignore App") { model.updatePreference(id) { $0.ignored.toggle() } }
+        Button(pref.ignored ? "Stop Ignoring \(row.app.name)" : "Ignore \(row.app.name)") { model.updatePreference(id) { $0.ignored.toggle() } }
         if !pref.isEmpty {
             Button("Reset Preferences") { model.resetPreference(id) }
         }
         Divider()
-        Button("Reveal in Finder") { NSWorkspace.shared.activateFileViewerSelecting([row.app.path]) }
+        Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting([row.app.path]) }
         if let page = row.status.update?.pageURL {
-            Button("Open Release Notes Page") { NSWorkspace.shared.open(page) }
+            Button("Open Release Notes") { NSWorkspace.shared.open(page) }
         }
-        Button("Show Check Log…") { model.checkLogFor = row.id }
+        Button("Show Check Log") { model.checkLogFor = row.id }
         Button("Copy Diagnostics") { model.copyDiagnostics(for: row) }
         if let url = ProjectLinks.reportProblem(app: row.app, diagnostics: model.diagnostics(for: row)) {
             Button("Report a Problem…") { NSWorkspace.shared.open(url) }
@@ -444,17 +618,19 @@ enum ProjectLinks {
 struct PackageRowView: View {
     @Environment(AppModel.self) private var model
     let package: PackageUpdate
+    @ScaledMetric(relativeTo: .body) private var iconSize = 36
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "shippingbox.fill")
-                .font(.system(size: 17))
+                .font(.title3)
                 .foregroundStyle(.secondary)
-                .frame(width: 36, height: 36)
+                .frame(width: iconSize, height: iconSize)
                 .background(RoundedRectangle(cornerRadius: 8).fill(.quaternary))
+                .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 3) {
-                Text(package.name).font(.system(size: 14, weight: .medium, design: .monospaced))
-                versionLine(package.installed, package.latest).font(.system(size: 12)).monospacedDigit()
+                Text(package.name).font(.body.weight(.medium).monospaced())
+                versionLine(package.installed, package.latest).font(.subheadline).monospacedDigit()
                 if let failure = model.failures[package.id] {
                     Text(failure.message).font(.caption2).foregroundStyle(.red).lineLimit(3).textSelection(.enabled)
                 }
@@ -467,11 +643,14 @@ struct PackageRowView: View {
                 if model.queue.contains(package.id) {
                     Text("Queued").font(.caption).foregroundStyle(.secondary)
                 } else {
-                    UpdatePill(title: "Update") { model.upgrade(package) }
+                    UpdatePill(title: model.failures[package.id] == nil ? "Update" : "Try Again", accessibilityName: package.name) { model.upgrade(package) }
                 }
             }
         }
-        .padding(.vertical, 6)
+        .padding(.vertical, 4)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(package.name), \(package.manager.label), \(package.installed), update to \(package.latest) available")
+        .accessibilityAction(named: "Update") { model.upgrade(package) }
         .contextMenu {
             Button("Ignore This Version") { model.updatePreference(package.id) { $0.skippedVersion = package.latest } }
             Button("Ignore \(package.name)") { model.updatePreference(package.id) { $0.ignored = true } }
@@ -490,7 +669,8 @@ struct HistoryList: View {
 
     var body: some View {
         if model.history.isEmpty {
-            ContentUnavailableView("Nothing has been updated yet", systemImage: "clock")
+            ContentUnavailableView("No Updates Yet", systemImage: "clock",
+                                   description: Text("Apps and packages you update with Uppdatera appear here for 90 days."))
         } else {
             List(model.history) { entry in
                 HStack(spacing: 12) {
@@ -500,17 +680,66 @@ struct HistoryList: View {
                         Image(systemName: "shippingbox.fill").foregroundStyle(.secondary).frame(width: 36, height: 36)
                     }
                     VStack(alignment: .leading, spacing: 3) {
-                        Text(entry.name).font(.system(size: 14, weight: .medium))
-                        versionLine(entry.from, entry.to).font(.system(size: 12))
+                        Text(entry.name).font(.body.weight(.medium))
+                        versionLine(entry.from, entry.to).font(.subheadline).monospacedDigit()
                     }
                     Spacer()
                     VStack(alignment: .trailing, spacing: 3) {
-                        Text(entry.date.formatted(date: .abbreviated, time: .shortened)).font(.caption)
+                        Text(entry.date, format: .relative(presentation: .named)).font(.caption)
+                            .help(entry.date.formatted(date: .complete, time: .shortened))
                         Text(entry.via).font(.caption).foregroundStyle(.secondary)
                     }
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 4)
+                .accessibilityElement(children: .combine)
             }
         }
+    }
+}
+
+// MARK: - Package detail
+
+struct PackageDetail: View {
+    @Environment(AppModel.self) private var model
+    let package: PackageUpdate
+
+    var body: some View {
+        let command = package.manager.upgradeCommand(package.name)
+        Form {
+            Section {
+                LabeledContent("Manager", value: package.manager.label)
+                LabeledContent("Installed", value: package.installed)
+                LabeledContent("Available", value: package.latest)
+            } header: {
+                Text(package.name).font(.title2.bold().monospaced()).textCase(nil).foregroundStyle(.primary)
+            }
+            if let failure = model.failures[package.id] {
+                Section("Last Attempt Failed") {
+                    Text(failure.message).font(.callout.monospaced()).textSelection(.enabled).foregroundStyle(.red)
+                }
+            }
+            Section("Command") {
+                HStack {
+                    Text(command).font(.callout.monospaced()).textSelection(.enabled)
+                    Spacer()
+                    Button("Copy", systemImage: "doc.on.doc") {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(command, forType: .string)
+                    }
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).help("Copy Command")
+                }
+            }
+            Section {
+                if let state = model.installing[package.id] {
+                    InstallProgress(state: state)
+                } else {
+                    Button(model.failures[package.id] == nil ? "Update to \(package.latest)" : "Try Again") { model.upgrade(package) }
+                        .buttonStyle(.borderedProminent)
+                }
+                Button("Ignore This Version") { model.updatePreference(package.id) { $0.skippedVersion = package.latest } }
+                Button("Ignore \(package.name)") { model.updatePreference(package.id) { $0.ignored = true } }
+            }
+        }
+        .formStyle(.grouped)
     }
 }

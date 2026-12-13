@@ -48,6 +48,12 @@ enum SelfUpdate {
     }
 
     static func check(interactive: Bool) {
+        // Unasked, at most once a day: a modal on every launch or window reopen is a nag.
+        let defaults = UserDefaults.standard
+        if !interactive {
+            if let last = defaults.object(forKey: "selfUpdateLastCheck") as? Date, Date().timeIntervalSince(last) < 24 * 3600 { return }
+            defaults.set(Date(), forKey: "selfUpdateLastCheck")
+        }
         Task {
             guard let repo else {
                 if interactive {
@@ -63,12 +69,18 @@ enum SelfUpdate {
                     if interactive { alert("Uppdatera is up to date", "You have version \(current), the newest.") }
                     return
                 }
+                if !interactive, defaults.string(forKey: "selfUpdateSkipped") == latest { return }
                 let answer = NSAlert()
                 answer.messageText = "Uppdatera \(latest) is available"
                 answer.informativeText = "You have \(current). Install it and restart Uppdatera?"
                 answer.addButton(withTitle: "Install and Restart")
                 answer.addButton(withTitle: "Later")
-                guard answer.runModal() == .alertFirstButtonReturn else { return }
+                answer.addButton(withTitle: "Skip This Version")
+                switch answer.runModal() {
+                case .alertFirstButtonReturn: break
+                case .alertThirdButtonReturn: defaults.set(latest, forKey: "selfUpdateSkipped"); return
+                default: return
+                }
                 let update = UpdateInfo(version: latest, downloadURL: release.assetURL, pageURL: release.pageURL, source: .github)
                 try await Installer.installSelf(update) { stage, fraction in
                     Task { @MainActor in DockProgress.show(stage == .downloading ? fraction : nil) }
@@ -114,7 +126,7 @@ struct OnboardingView: View {
                     page("arrow.down.circle.fill", "Welcome to Uppdatera",
                          "Uppdatera keeps the apps in your Applications folder and the tools from Homebrew, npm, Go and other package managers up to date.\n\nIt only installs a download when Apple has notarized it and it's signed by the same developer as the copy you have. The old version goes to the Trash, so you can always go back.")
                 case 1:
-                    page("clock", "How often should it look?", "You can change this at any time in Settings.") {
+                    page("clock", "How often should it look?", "Closing the window doesn't stop Uppdatera: it stays in the menu bar and checks on this schedule. You can change it at any time in Settings.") {
                         Picker("Check for updates", selection: $model.frequency) {
                             ForEach(CheckFrequency.allCases) { Text($0.label).tag($0) }
                         }
@@ -137,9 +149,13 @@ struct OnboardingView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             HStack {
-                ForEach(0..<4) { i in
-                    Circle().fill(i == step ? Color.accentColor : Color.secondary.opacity(0.3)).frame(width: 7, height: 7)
+                HStack(spacing: 8) {
+                    ForEach(0..<4) { i in
+                        Circle().fill(i == step ? Color.accentColor : Color.secondary.opacity(0.3)).frame(width: 7, height: 7)
+                    }
                 }
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("Page \(step + 1) of 4")
                 Spacer()
                 if step > 0 { Button("Back") { step -= 1 } }
                 Button(step == 3 ? "Start Using Uppdatera" : "Continue") {
@@ -147,6 +163,8 @@ struct OnboardingView: View {
                         UserDefaults.standard.set(true, forKey: "onboarded")
                         dismiss()
                     } else {
+                        // Ask macOS only now, right after saying why.
+                        if step == 2, model.notificationsEnabled { model.requestNotificationPermission() }
                         step += 1
                     }
                 }

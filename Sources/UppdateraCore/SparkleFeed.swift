@@ -10,6 +10,9 @@ public struct AppcastItem: Sendable, Hashable {
     public var releaseNotesURL: URL?
     public var descriptionHTML: String?
     public var minimumSystemVersion: String?
+    public var maximumSystemVersion: String?
+    /// `sparkle:hardwareRequirements`, e.g. "arm64" for an Apple silicon–only build.
+    public var hardwareRequirements: String?
     public var channel: String?
     public var os: String?
     public var published: Date?
@@ -30,12 +33,16 @@ public enum AppcastParser {
     /// The newest item a stable user on this Mac should get: no beta channel, macOS only,
     /// and a minimum system version this Mac meets.
     public static func newestEligible(_ items: [AppcastItem], channel: String? = nil,
-                                      osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion) -> AppcastItem? {
+                                      osVersion: OperatingSystemVersion = ProcessInfo.processInfo.operatingSystemVersion,
+                                      appleSilicon: Bool = isAppleSilicon) -> AppcastItem? {
         let current = AppVersion("\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)")!
         let eligible = items.filter { item in
             if let c = item.channel, !c.isEmpty, c != channel { return false }
             if let os = item.os, !os.lowercased().hasPrefix("mac") { return false }
             if let min = item.minimumSystemVersion.flatMap(AppVersion.init), current < min { return false }
+            // An update this Mac can't run isn't an update: too new a macOS required, or the wrong chip.
+            if let max = item.maximumSystemVersion.flatMap(AppVersion.init), max < current { return false }
+            if !appleSilicon, item.hardwareRequirements?.lowercased().contains("arm64") == true { return false }
             return item.downloadURL != nil || item.releaseNotesURL != nil
         }
         return eligible.max { a, b in
@@ -45,9 +52,18 @@ public enum AppcastParser {
         }
     }
 
+    public static var isAppleSilicon: Bool {
+        var value: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        // Also true under Rosetta, where the Mac itself is Apple silicon.
+        return sysctlbyname("hw.optional.arm64", &value, &size, nil, 0) == 0 && value == 1
+    }
+
     private final class Delegate: NSObject, XMLParserDelegate {
         var items: [AppcastItem] = []
         private var current: AppcastItem?
+        /// Enclosures inside <sparkle:deltas> are patches against one old build, never the full download.
+        private var inDeltas = false
         private var text = ""
         private static let dateFormats: [DateFormatter] = ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, d MMM yyyy HH:mm:ss Z", "yyyy-MM-dd'T'HH:mm:ssZ"].map {
             let f = DateFormatter()
@@ -61,7 +77,8 @@ public enum AppcastParser {
             text = ""
             if name == "item" { current = AppcastItem(); return }
             guard current != nil else { return }
-            if name == "enclosure" {
+            if name == "sparkle:deltas" { inDeltas = true; return }
+            if name == "enclosure", !inDeltas {
                 if let url = attributes["url"].flatMap({ URL(string: $0) }) {
                     // Some feeds carry several enclosures (delta, other OS); keep the first macOS one.
                     let os = attributes["sparkle:os"]
@@ -86,6 +103,7 @@ public enum AppcastParser {
             defer { text = "" }
             guard current != nil else { return }
             switch name {
+            case "sparkle:deltas": inDeltas = false
             case "item":
                 items.append(current!)
                 current = nil
@@ -96,6 +114,8 @@ public enum AppcastParser {
                 if current!.releaseNotesURL == nil { current!.releaseNotesURL = URL(string: value) }
             case "description": if !value.isEmpty { current!.descriptionHTML = value }
             case "sparkle:minimumSystemVersion": current!.minimumSystemVersion = value
+            case "sparkle:maximumSystemVersion": current!.maximumSystemVersion = value
+            case "sparkle:hardwareRequirements": current!.hardwareRequirements = value
             case "sparkle:channel": current!.channel = value
             case "sparkle:criticalUpdate": current!.isCritical = true
             case "pubDate":

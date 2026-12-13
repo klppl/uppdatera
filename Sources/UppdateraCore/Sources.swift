@@ -22,6 +22,8 @@ public actor CaskCatalogue {
     private var byAppName: [String: CaskEntry] = [:]
     private var byToken: [String: CaskEntry] = [:]
     private var loadedAt: Date?
+    /// One download for every caller: checks run in parallel and the actor is reentrant.
+    private var loading: Task<Void, Never>?
 
     public func entry(forAppNamed fileName: String) async -> CaskEntry? {
         await loadIfNeeded()
@@ -50,6 +52,14 @@ public actor CaskCatalogue {
 
     private func loadIfNeeded() async {
         if let loadedAt, Date().timeIntervalSince(loadedAt) < Self.maxAge { return }
+        if let loading { return await loading.value }
+        let task = Task { await load() }
+        loading = task
+        await task.value
+        loading = nil
+    }
+
+    private func load() async {
         let cacheURL = Storage.caches.appendingPathComponent("cask.json")
         var data: Data?
         if let attrs = try? FileManager.default.attributesOfItem(atPath: cacheURL.path),

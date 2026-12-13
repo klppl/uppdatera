@@ -27,10 +27,42 @@ final class AppVersionTests: XCTestCase {
     func testSchemeMismatch() {
         XCTAssertTrue(v("2024.10").looksIncomparable(with: v("3.2")))
         XCTAssertFalse(v("3.2").looksIncomparable(with: v("4.0")))
+        // Plain build numbers always compare, however far apart.
+        XCTAssertFalse(v("120").looksIncomparable(with: v("145")))
+        XCTAssertFalse(v("1985").looksIncomparable(with: v("1992")))
+    }
+
+    func testSpelledOutPrerelease() {
+        XCTAssertTrue(v("2.0 Beta 3").isPrerelease)
+        XCTAssertLessThan(v("2.0 Beta 3"), v("2.0"))
+        XCTAssertLessThan(v("3.0 RC 1"), v("3.0"))
+        XCTAssertEqual(v("7.1 (2245)"), v("7.1"))           // a build in brackets is still dropped
+        XCTAssertFalse(v("5.2 Build 900").isPrerelease)
     }
 }
 
 final class AppcastTests: XCTestCase {
+    func testDeltasAndHardware() {
+        let xml = """
+        <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+          <item>
+            <sparkle:version>300</sparkle:version>
+            <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
+            <sparkle:deltas><enclosure url="https://x.test/delta-299-300.delta" sparkle:deltaFrom="299"/></sparkle:deltas>
+            <enclosure url="https://x.test/App-3.0.zip"/>
+          </item>
+          <item>
+            <sparkle:version>200</sparkle:version>
+            <enclosure url="https://x.test/App-2.0.zip"/>
+          </item>
+        </channel></rss>
+        """
+        let items = AppcastParser.parse(Data(xml.utf8))
+        XCTAssertEqual(items.first?.downloadURL?.lastPathComponent, "App-3.0.zip")
+        XCTAssertEqual(AppcastParser.newestEligible(items, appleSilicon: true)?.version, "300")
+        XCTAssertEqual(AppcastParser.newestEligible(items, appleSilicon: false)?.version, "200")
+    }
+
     let feed = """
     <?xml version="1.0" encoding="utf-8"?>
     <rss version="2.0" xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle">

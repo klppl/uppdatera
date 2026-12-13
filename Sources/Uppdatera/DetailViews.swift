@@ -42,7 +42,7 @@ struct AppDetail: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(row.app.name).font(.title2.bold()).lineLimit(2)
-            Text(row.app.bundleID).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            Text(row.app.bundleID).font(.caption).foregroundStyle(.tertiary).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
             if let update = row.status.update {
                 // One line when there's room; otherwise the source and date go underneath.
                 ViewThatFits(in: .horizontal) {
@@ -62,9 +62,14 @@ struct AppDetail: View {
         if let state = model.installing[row.id] {
             InstallProgress(state: state)
         } else if let update = row.status.update {
-            Button(update.source == .appStore ? "Open in App Store" : "Update") { model.install(row) }
+            // Same word as the row's button; the help says how it will happen.
+            Button("Update") { model.install(row) }
                 .buttonStyle(.borderedProminent)
                 .fixedSize()
+                .help(update.source == .appStore || row.app.isAppStore
+                      ? "Updates through the App Store (with mas installed, without leaving Uppdatera)"
+                      : update.caskToken != nil ? "Runs brew upgrade --cask \(update.caskToken!)"
+                      : "Downloads it, checks Apple's notarization and the developer's signature, then installs. The old version goes to the Trash.")
         }
         Menu("More") { AppActions(row: row) }.fixedSize()
     }
@@ -82,7 +87,8 @@ struct AppDetail: View {
         HStack(spacing: 6) {
             SourceBadge(text: update.caskToken != nil ? "Homebrew" : update.source.label)
             if let date = update.published {
-                Text(date.formatted(date: .abbreviated, time: .omitted)).font(.caption).foregroundStyle(.secondary)
+                Text(date, format: .relative(presentation: .named)).font(.caption).foregroundStyle(.secondary)
+                    .help(date.formatted(date: .long, time: .omitted))
             }
         }
         .fixedSize()
@@ -105,7 +111,7 @@ struct AppDetail: View {
             }
         case nil:
             ContentUnavailableView {
-                Label("No release notes", systemImage: "doc.text")
+                Label(row.status.update == nil ? "No Update" : "No Release Notes", systemImage: "doc.text")
             } description: {
                 switch row.status {
                 case .updateAvailable: Text("The source didn't include any.")
@@ -114,7 +120,8 @@ struct AppDetail: View {
                 case .upToDate: Text("This app is up to date.")
                 }
             } actions: {
-                if let page = row.status.update?.pageURL { Button("Open Release Page") { NSWorkspace.shared.open(page) } }
+                if let page = row.status.update?.pageURL { Button("Open Release Notes") { NSWorkspace.shared.open(page) } }
+                Button("Show Check Log") { model.checkLogFor = row.id }
             }
         }
     }
@@ -257,8 +264,12 @@ struct FailureBanner: View {
     var body: some View {
         HStack(alignment: .top) {
             Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                .accessibilityHidden(true)
             Text(failure.message).textSelection(.enabled)
             Spacer()
+            if row.status.update != nil, model.installing[row.id] == nil {
+                Button("Try Again") { model.install(row) }
+            }
             switch failure.remedy {
             case .openAppManagementSettings?:
                 Button("Open App Management") { NSWorkspace.shared.open(SystemSettings.appManagement) }
@@ -268,7 +279,7 @@ struct FailureBanner: View {
             }
             // Opens a prefilled GitHub issue; nothing is sent until the user submits it there.
             if let url = ProjectLinks.reportInstallFailure(row: row, failure: failure, diagnostics: model.diagnostics(for: row)) {
-                Button("Report…") { NSWorkspace.shared.open(url) }
+                Button("Report on GitHub") { NSWorkspace.shared.open(url) }
                     .help("Open a GitHub issue with this error and the app's diagnostics filled in")
             }
             Button("Dismiss") { model.failures[row.id] = nil }

@@ -28,6 +28,9 @@ public struct UpdateChecker: Sendable {
         var info: UpdateInfo?
         var latestSeen: String?
         var decided = false
+        /// A source that couldn't be reached. When nothing else decided, the answer is "couldn't
+        /// check" (try again later), not "no source" (needs a rule).
+        var unreachable: String?
 
         func consider(_ candidate: UpdateInfo?, comparison: Comparison, from label: String) {
             guard let candidate else { return }
@@ -56,6 +59,7 @@ public struct UpdateChecker: Sendable {
                 if candidate == nil { trace.append("Rule (\(source.kind.rawValue)): no version found") }
             } catch {
                 trace.append("Rule (\(source.kind.rawValue)) failed: \(error.localizedDescription)")
+                unreachable = unreachable ?? error.localizedDescription
             }
         } else if source?.kind == AppRule.Source.Kind.none {
             let page = rule?.downloadPage.map { " Download page: \($0)" } ?? ""
@@ -74,6 +78,10 @@ public struct UpdateChecker: Sendable {
                 }
             } catch {
                 trace.append("App Store lookup failed: \(error.localizedDescription)")
+                unreachable = unreachable ?? error.localizedDescription
+            }
+            if !decided, let unreachable {
+                return finish(.failed("The App Store couldn't be reached: \(unreachable)"), trace: trace)
             }
             if !decided {
                 return finish(.unknown("The App Store has no listing Uppdatera can read."), trace: trace)
@@ -97,6 +105,7 @@ public struct UpdateChecker: Sendable {
                 }
             } catch {
                 trace.append("Sparkle feed \(feed.host ?? "") failed: \(error.localizedDescription)")
+                unreachable = unreachable ?? error.localizedDescription
             }
         }
 
@@ -144,6 +153,9 @@ public struct UpdateChecker: Sendable {
             return finish(.updateAvailable(found), trace: trace)
         }
         if decided { return finish(.upToDate(latest: latestSeen), trace: trace) }
+        if let unreachable {
+            return finish(.failed("Couldn't check: \(unreachable)"), trace: trace)
+        }
         return finish(.unknown("No source knows about this app. Add a rule for \(app.bundleID)."), trace: trace)
     }
 

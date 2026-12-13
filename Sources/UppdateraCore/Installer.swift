@@ -45,7 +45,12 @@ public enum Installer {
         if let token = update.caskToken {
             progress(.quitting, nil)
             let wasRunning = try await quit(app, force: forceQuit)
-            let outcome = try await brewUpgradeCask(token, app: app, progress: progress)
+            let outcome: InstallOutcome
+            do {
+                outcome = try await brewUpgradeCask(token, app: app, progress: progress)
+            } catch {
+                throw await reopening(app, if: wasRunning, after: error)
+            }
             if wasRunning {
                 progress(.relaunching, nil)
                 await relaunch(app.path)
@@ -69,10 +74,19 @@ public enum Installer {
         guard let candidate else {
             if isPackage(file) {
                 // Keep the package around for Installer.app; the temp folder would delete it.
-                let kept = FileManager.default.homeDirectoryForCurrentUser
-                    .appendingPathComponent("Downloads/\(file.lastPathComponent)")
-                try? FileManager.default.copyItem(at: file, to: kept)
-                _ = await MainActor.run { NSWorkspace.shared.open(kept) }
+                // Never open a stale file of the same name left from an earlier download.
+                let downloads = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Downloads")
+                var kept = downloads.appendingPathComponent(file.lastPathComponent)
+                var n = 2
+                while FileManager.default.fileExists(atPath: kept.path) {
+                    kept = downloads.appendingPathComponent("\(file.deletingPathExtension().lastPathComponent) \(n).\(file.pathExtension)")
+                    n += 1
+                }
+                do { try FileManager.default.copyItem(at: file, to: kept) } catch {
+                    throw InstallError("The installer package couldn't be saved to Downloads: \(error.localizedDescription)")
+                }
+                let saved = kept
+                _ = await MainActor.run { NSWorkspace.shared.open(saved) }
                 return .handedOff("This update is an installer package. It's open in Installer.")
             }
             throw InstallError("The download didn't contain \(app.fileName).", remedy: update.pageURL.map(InstallError.Remedy.openPage))
@@ -99,10 +113,14 @@ public enum Installer {
         let wasRunning = try await quit(app, force: forceQuit)
 
         progress(.replacing, nil)
-        if stagedBeside {
-            try await swap(staged, into: app)
-        } else {
-            try await privilegedReplace(app.path, with: staged)
+        do {
+            if stagedBeside {
+                try await swap(staged, into: app)
+            } else {
+                try await privilegedReplace(app.path, with: staged)
+            }
+        } catch {
+            throw await reopening(app, if: wasRunning, after: error)
         }
         let installed = AppScanner.read(app.path)?.displayVersion ?? update.version
 
@@ -345,6 +363,14 @@ public enum Installer {
         throw InstallError("\(app.name) didn't quit. Save your work, quit it, and try again.")
     }
 
+    /// An update that failed after quitting the app must not leave it closed.
+    static func reopening(_ app: InstalledApp, if wasRunning: Bool, after error: Error) async -> Error {
+        guard wasRunning else { return error }
+        await relaunch(app.path)
+        let message = (error as? InstallError)?.message ?? error.localizedDescription
+        return InstallError("\(message) \(app.name) was reopened.", remedy: (error as? InstallError)?.remedy)
+    }
+
     static func relaunch(_ url: URL) async {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
@@ -383,18 +409,25 @@ public enum Installer {
         let oldName = target.deletingPathExtension().lastPathComponent + " (replaced by Uppdatera \(Int(Date().timeIntervalSince1970))).app"
         let owner = (try? FileManager.default.attributesOfItem(atPath: target.path)[.ownerAccountName] as? String) ?? "root"
         let q = Command.quote
+        let user = NSUserName()
+        let incoming = target.deletingLastPathComponent().appendingPathComponent(".uppdatera-incoming-\(UUID().uuidString.prefix(8)).app")
+        let old = trash.appendingPathComponent(oldName)
+        // Copy in first; only then move the old copy out. If the final move fails, the old copy goes back.
         let script = [
-            "/bin/mv -f \(q(target.path)) \(q(trash.appendingPathComponent(oldName).path))",
-            "/usr/bin/ditto \(q(staged.path)) \(q(target.path))",
-            "/usr/sbin/chown -R \(q(owner)) \(q(target.path))",
-        ].joined(separator: " && ")
+            "/usr/bin/ditto \(q(staged.path)) \(q(incoming.path))",
+            "/usr/sbin/chown -R \(q(owner)) \(q(incoming.path))",
+            "/bin/mv -f \(q(target.path)) \(q(old.path))",
+            "{ /bin/mv -f \(q(incoming.path)) \(q(target.path)) || { /bin/mv -f \(q(old.path)) \(q(target.path)); false; }; }",
+            "{ /usr/sbin/chown -R \(q(user)) \(q(old.path)) || true; }", // so you can empty or restore it
+        ].joined(separator: " && ") + " || { /bin/rm -rf \(q(incoming.path)); false; }"
         let source = "do shell script \"\(script.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\" with administrator privileges"
-        let error: String? = await MainActor.run {
-            var info: NSDictionary?
-            NSAppleScript(source: source)?.executeAndReturnError(&info)
-            return info.map { ($0[NSAppleScript.errorMessage] as? String) ?? "Unknown error" }
+        // osascript keeps the copy off the main thread, so the window stays responsive.
+        let r = try await Command.run("/usr/bin/osascript", ["-e", source], timeout: 1800)
+        if !r.succeeded {
+            if r.stderr.contains("-128") { throw InstallError("The update was cancelled. Nothing was changed.") }
+            let detail = r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw InstallError("The app couldn't be replaced with administrator rights. Nothing was changed.\(detail.isEmpty ? "" : " (\(detail))")")
         }
-        if let error { throw InstallError("The app couldn't be replaced with administrator rights: \(error)") }
     }
 
     // MARK: App Store

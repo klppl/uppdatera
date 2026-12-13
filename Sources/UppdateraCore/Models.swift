@@ -91,6 +91,13 @@ public enum AppStatus: Hashable, Sendable, Codable {
         if case let .updateAvailable(info) = self { return info }
         return nil
     }
+    /// A real answer from a source, worth keeping when a later check can't get through.
+    public var isDefinite: Bool {
+        switch self {
+        case .upToDate, .updateAvailable: true
+        default: false
+        }
+    }
 }
 
 public struct CheckResult: Sendable {

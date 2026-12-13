@@ -5,17 +5,34 @@ import UserNotifications
 /// Posts "update available" notifications, once per app and version. The ledger is a file, so
 /// the window and the background agent never announce the same update twice.
 enum Announcer {
-    static func announce(_ items: [(key: String, label: String)]) async {
+    static let category = "updates"
+    static let updateAllAction = "update-all"
+
+    /// Registers the notification's "Update All" button. Called at launch by the app and the agent.
+    static func registerCategory() {
         guard Bundle.main.bundleIdentifier != nil else { return }
-        var announced = Set(Storage.load([String].self, from: "announced.json") ?? [])
+        let updateAll = UNNotificationAction(identifier: updateAllAction, title: "Update All", options: [.foreground])
+        UNUserNotificationCenter.current().setNotificationCategories([
+            UNNotificationCategory(identifier: category, actions: [updateAll], intentIdentifiers: []),
+        ])
+    }
+
+    /// `quiet`: the user is looking at the list already; remember what they've seen, post nothing.
+    static func announce(_ items: [(key: String, label: String)], quiet: Bool = false) async {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        let announced = Set(Storage.load([String].self, from: "announced.json") ?? [])
         let fresh = items.filter { !announced.contains($0.key) }
-        guard !fresh.isEmpty else { return }
-        fresh.forEach { announced.insert($0.key) }
-        Storage.save(Array(announced), to: "announced.json")
+        // Only what's still pending is kept, so the ledger doesn't grow forever.
+        let ledger = announced.intersection(items.map(\.key)).union(fresh.map(\.key))
+        if ledger != announced { Storage.save(Array(ledger).sorted(), to: "announced.json") }
+        guard !fresh.isEmpty, !quiet else { return }
 
         let content = UNMutableNotificationContent()
-        content.title = fresh.count == 1 ? "Update available" : "\(fresh.count) updates available"
-        content.body = fresh.prefix(4).map(\.label).joined(separator: ", ") + (fresh.count > 4 ? ", and more" : "")
+        content.title = fresh.count == 1 ? "Update Available" : "\(fresh.count) Updates Available"
+        content.body = fresh.prefix(4).map(\.label).joined(separator: "\n") + (fresh.count > 4 ? "\nand \(fresh.count - 4) more" : "")
+        content.categoryIdentifier = category
+        content.threadIdentifier = "updates"
+        content.badge = NSNumber(value: items.count)
         let request = UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
         try? await UNUserNotificationCenter.current().add(request)
     }
@@ -26,11 +43,11 @@ enum Announcer {
         let appItems = apps.compactMap { app, status -> (key: String, label: String)? in
             guard let v = status.update?.version,
                   (preferences[app.bundleID] ?? UpdatePreference()).suppression(of: v) == nil else { return nil }
-            return ("\(app.bundleID)@\(v)", "\(app.name) \(v)")
+            return ("\(app.bundleID)@\(v)", "\(app.name) \(app.displayVersion) → \(v)")
         }
         let packageItems = packages.compactMap { p -> (key: String, label: String)? in
             guard !p.pinned, (preferences[p.id] ?? UpdatePreference()).suppression(of: p.latest) == nil else { return nil }
-            return ("\(p.id)@\(p.latest)", "\(p.name) \(p.latest)")
+            return ("\(p.id)@\(p.latest)", "\(p.name) \(p.installed) → \(p.latest)")
         }
         return appItems + packageItems
     }
@@ -72,6 +89,7 @@ enum BackgroundCheck {
         defaults.set(Date(), forKey: "lastCheck")
 
         if defaults.object(forKey: "notifications") as? Bool ?? true {
+            Announcer.registerCategory()
             let preferences = Storage.load([String: UpdatePreference].self, from: "preferences.json") ?? [:]
             await Announcer.announce(Announcer.items(apps: checked.map { ($0.app, $0.result.status) }, packages: packages,
                                                      preferences: preferences))

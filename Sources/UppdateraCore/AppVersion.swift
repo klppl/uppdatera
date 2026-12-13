@@ -31,6 +31,14 @@ public struct AppVersion: Comparable, Hashable, Sendable, CustomStringConvertibl
         var s = Substring(trimmed)
         guard let firstDigit = s.firstIndex(where: \.isNumber) else { return nil }
         s = s[firstDigit...]
+        // "2.0 Beta 3" is a beta, not 2.0: a spelled-out pre-release word after a space is kept.
+        if let space = s.firstIndex(of: " ") {
+            let after = s[s.index(after: space)...].lowercased()
+            let words = ["alpha", "beta", "rc", "preview", "pre", "nightly", "canary"]
+            if words.contains(where: { after.hasPrefix($0) }) {
+                s = Substring(s.replacingCharacters(in: space...space, with: "-"))
+            }
+        }
         for cut in ["+", ",", " ", "("] {
             if let i = s.firstIndex(of: Character(cut)) { s = s[..<i] }
         }
@@ -100,6 +108,8 @@ public struct AppVersion: Comparable, Hashable, Sendable, CustomStringConvertibl
     /// True when two versions look like they use different numbering schemes,
     /// e.g. `2024.10` against `3.2`. Comparing those would produce nonsense.
     public func looksIncomparable(with other: AppVersion) -> Bool {
+        // Two plain build numbers ("120" and "145", "1985" and "1992") always compare.
+        if numbers.count == 1, other.numbers.count == 1 { return false }
         let a = major, b = other.major
         if (a >= 1990) != (b >= 1990) { return true }
         if a < 1990 && b < 1990 && abs(a - b) > 20 { return true }

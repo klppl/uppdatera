@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UppdateraCore
+import UserNotifications
 
 @main
 enum Entry {
@@ -14,31 +15,60 @@ enum Entry {
     }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    let model = AppModel()
+
+    /// Set this early so a click on a notification the background agent posted is caught too.
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        guard Bundle.main.bundleIdentifier != nil else { return }
+        UNUserNotificationCenter.current().delegate = self
+        Announcer.registerCategory()
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse) async {
+        let action = response.actionIdentifier
+        await MainActor.run {
+            if action == Announcer.updateAllAction { model.updateAll() }
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
     // Closing the window leaves Uppdatera in the menu bar, checking on schedule.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    /// Here, not in the window's .task: opened at login with no window, checks must still run.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        model.start()
+        SelfUpdate.check(interactive: false)
+    }
 }
 
 struct UppdateraApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
-    @State private var model = AppModel()
+    private var model: AppModel { delegate.model }
 
     var body: some Scene {
         Window("Uppdatera", id: "main") {
             ContentView()
                 .environment(model)
                 .frame(minWidth: 900, minHeight: 540)
-                .task {
-                    model.start()
-                    SelfUpdate.check(interactive: false)
-                }
         }
         .commands {
             CommandGroup(after: .appInfo) {
                 Button("Check for Uppdatera Updates…") { SelfUpdate.check(interactive: true) }
+            }
+            CommandMenu("Updates") {
                 Button("Check for Updates") { model.checkNow() }
                     .keyboardShortcut("r")
                     .disabled(model.isChecking)
+                Button(model.pendingIDs().isEmpty ? "Update All" : "Update All (\(model.pendingIDs().count))") { model.updateAll() }
+                    .keyboardShortcut("u", modifiers: [.command, .shift])
+                    .disabled(model.pendingIDs().isEmpty)
+                if !model.queue.isEmpty {
+                    Button("Stop Updating") { model.cancelQueue() }
+                        .keyboardShortcut(".")
+                }
             }
             CommandGroup(replacing: .help) {
                 if let url = ProjectLinks.reportMissingApp {
@@ -47,11 +77,6 @@ struct UppdateraApp: App {
                 if let repo = ProjectLinks.repo, let url = URL(string: "https://github.com/\(repo)") {
                     Button("Uppdatera on GitHub") { NSWorkspace.shared.open(url) }
                 }
-            }
-            CommandGroup(after: .newItem) {
-                Button("Update All") { model.updateAll() }
-                    .keyboardShortcut("u", modifiers: [.command, .shift])
-                    .disabled(model.badgeCount == 0)
             }
         }
 
@@ -63,6 +88,7 @@ struct UppdateraApp: App {
             MenuBarContent().environment(model)
         } label: {
             Image(systemName: model.badgeCount > 0 ? "arrow.down.circle.fill" : "arrow.down.circle")
+                .accessibilityLabel(model.badgeCount == 0 ? "Uppdatera, up to date" : "Uppdatera, \(model.badgeCount) updates")
             if model.badgeCount > 0 { Text("\(model.badgeCount)") }
         }
     }
@@ -72,27 +98,45 @@ struct MenuBarContent: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openWindow) private var openWindow
 
+    private func open() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
     var body: some View {
         if model.isChecking {
             Text("Checking… \(model.checked) of \(model.toCheck)")
-        } else if model.badgeCount == 0 {
-            Text("Everything is up to date")
+        } else {
+            Text(model.summary())
         }
+        if !model.updates.isEmpty { Divider() }
+        // Each app is a submenu: one stray click shouldn't quit and replace an app.
         ForEach(model.updates.prefix(12)) { row in
-            Button("\(row.app.name)  \(row.app.displayVersion) → \(row.status.update?.version ?? "")") { model.install(row) }
+            Menu {
+                Button("Update to \(row.status.update?.version ?? "")") { model.install(row) }
+                if let version = row.status.update?.version {
+                    Button("Ignore This Version") { model.updatePreference(row.app.bundleID) { $0.skippedVersion = version } }
+                }
+                Divider()
+                Button("Show in Uppdatera") { open() }
+            } label: {
+                Text(row.app.name)
+                Text("\(row.app.displayVersion) → \(row.status.update?.version ?? "")")
+            }
+        }
+        if model.updates.count > 12 {
+            Button("\(model.updates.count - 12) more…") { open() }
         }
         if model.checkPackages && !model.visiblePackages.isEmpty {
-            Text("\(model.visiblePackages.count) package updates")
+            Button(model.visiblePackages.count == 1 ? "1 package update…" : "\(model.visiblePackages.count) package updates…") { open() }
         }
         Divider()
-        Button("Update All") { model.updateAll() }.disabled(model.badgeCount == 0)
-        Button("Check Now") { model.checkNow() }.disabled(model.isChecking)
-        Button("Open Uppdatera") {
-            openWindow(id: "main")
-            NSApp.activate(ignoringOtherApps: true)
-        }
+        Button(model.pendingIDs().isEmpty ? "Update All" : "Update All (\(model.pendingIDs().count))") { model.updateAll() }
+            .disabled(model.pendingIDs().isEmpty)
+        Button("Check for Updates") { model.checkNow() }.disabled(model.isChecking)
+        Button("Open Uppdatera") { open() }
         Divider()
-        Button("Quit Uppdatera") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        Button("Quit Uppdatera") { NSApp.terminate(nil) }
     }
 }
 

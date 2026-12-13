@@ -66,6 +66,8 @@ struct AppRow: Identifiable, Hashable {
 struct InstallState: Hashable {
     var stage: String
     var fraction: Double?
+    /// Ties progress reports to one install, so a late report can't revive a finished one.
+    var token = UUID()
 }
 
 struct Failure: Hashable {
@@ -99,6 +101,9 @@ final class AppModel {
     /// The app the Uninstall sheet is open for. Held whole, so the sheet outlives its row.
     var uninstallFor: AppRow?
     var queue: [String] = []
+    private var queueRunning = false
+    /// How the last Update All went; shown until dismissed.
+    var batchSummary: String?
 
     var frequency: CheckFrequency {
         didSet { UserDefaults.standard.set(frequency.rawValue, forKey: "frequency") }
@@ -154,7 +159,8 @@ final class AppModel {
 
     func start() {
         guard timer == nil else { return }
-        if notificationsEnabled { requestNotificationPermission() }
+        // On first run onboarding asks, after explaining why; the system prompt shouldn't land on top of it.
+        if notificationsEnabled, UserDefaults.standard.bool(forKey: "onboarded") { requestNotificationPermission() }
         let due = lastCheck.map { Date().timeIntervalSince($0) > (frequency.interval ?? .infinity) } ?? true
         let nothingToShow = rows.allSatisfy { $0.status == .pending }
         if due || nothingToShow { checkNow() }
@@ -287,31 +293,30 @@ final class AppModel {
 
     func count(for section: SidebarSection) -> Int {
         switch section {
+        // Badges mark what needs you; a count of everything in a list is noise.
         case .updates: badgeCount
-        case .history: history.filter { Date().timeIntervalSince($0.date) < 30 * 24 * 3600 }.count
-        case .applications: rows.count
         case .packages: checkPackages ? visiblePackages.count : 0
-        case .pinned: pinnedOrHeld.count
-        case .ignored: ignored.count
+        case .history, .applications, .pinned, .ignored: 0
         case .noSource: noSource.count
         }
     }
 
-    /// "12 of 61 apps and 7 packages have updates · Checked 1 hour ago"
-    var summary: String {
+    /// "3 app updates, 2 package updates · Checked 1 hour ago". `now` lets the view keep the time fresh.
+    func summary(now: Date = Date()) -> String {
         var parts: [String] = []
         if isChecking {
             parts.append("Checking \(checked) of \(toCheck)…")
         } else {
-            var line = "\(updates.count) of \(rows.count) apps"
-            if checkPackages { line += " and \(visiblePackages.count) packages" }
-            line += updates.count + visiblePackages.count == 1 ? " has updates" : " have updates"
-            parts.append(line)
+            let apps = updates.count, pkgs = checkPackages ? visiblePackages.count : 0
+            var counts: [String] = []
+            if apps > 0 { counts.append(apps == 1 ? "1 app update" : "\(apps) app updates") }
+            if pkgs > 0 { counts.append(pkgs == 1 ? "1 package update" : "\(pkgs) package updates") }
+            parts.append(counts.isEmpty ? "All up to date" : counts.joined(separator: ", "))
         }
-        if let lastCheck {
+        if let lastCheck, !isChecking {
             let f = RelativeDateTimeFormatter()
             f.unitsStyle = .full
-            parts.append("Checked " + f.localizedString(for: lastCheck, relativeTo: Date()))
+            parts.append(now.timeIntervalSince(lastCheck) < 60 ? "Checked just now" : "Checked " + f.localizedString(for: lastCheck, relativeTo: now))
         }
         return parts.joined(separator: " · ")
     }
@@ -344,8 +349,13 @@ final class AppModel {
                 }
                 while let (id, result) = await group.next() {
                     if let i = rows.firstIndex(where: { $0.id == id }) {
-                        rows[i].status = result.status
-                        rows[i].trace = result.trace
+                        // Offline or a flaky host: keep the last good answer instead of losing it.
+                        if case .failed = result.status, rows[i].status.isDefinite {
+                            rows[i].trace = result.trace + ["Kept the previous result; this check couldn't reach its source"]
+                        } else {
+                            rows[i].status = result.status
+                            rows[i].trace = result.trace
+                        }
                     }
                     checked += 1
                     if let app = pending.popFirst() {
@@ -404,77 +414,100 @@ final class AppModel {
     // MARK: Installing
 
     func install(_ row: AppRow) {
+        Task { await performInstall(row) }
+    }
+
+    private func performInstall(_ row: AppRow) async {
         guard let update = row.status.update, installing[row.id] == nil else { return }
         failures[row.id] = nil
         notices[row.id] = nil
-        installing[row.id] = InstallState(stage: "Waiting", fraction: nil)
+        let token = UUID()
+        installing[row.id] = InstallState(stage: "Starting", fraction: nil, token: token)
         let app = row.app
         let force = RulesStore.load().rules[app.bundleID]?.quit == "force"
-        Task {
-            do {
-                let outcome = try await Installer.install(app, update: update, forceQuit: force) { stage, fraction in
-                    Task { @MainActor in self.installing[app.id] = InstallState(stage: stage.rawValue, fraction: fraction) }
+        do {
+            let outcome = try await Installer.install(app, update: update, forceQuit: force) { stage, fraction in
+                Task { @MainActor in
+                    guard self.installing[app.id]?.token == token else { return }
+                    let next = InstallState(stage: stage.rawValue, fraction: fraction, token: token)
+                    // Download ticks arrive in the hundreds; only redraw for a visible change.
+                    if let now = self.installing[app.id], now.stage == next.stage,
+                       let a = now.fraction, let b = fraction, abs(a - b) < 0.01 { return }
+                    self.installing[app.id] = next
                 }
-                installing[app.id] = nil
-                switch outcome {
-                case let .installed(version):
-                    record(HistoryEntry(name: app.name, identifier: app.bundleID, from: app.displayVersion, to: version, via: update.source.label))
-                    if let fresh = AppScanner.read(app.path), let i = rows.firstIndex(where: { $0.id == app.id }) {
-                        rows[i] = AppRow(app: fresh, status: .upToDate(latest: version), trace: rows[i].trace + ["Installed \(version)"])
-                    }
-                    saveResults()
-                case let .handedOff(message):
-                    notices[app.id] = message
-                    watchForOutsideInstall(of: app)
-                }
-            } catch {
-                let stage = installing[app.id]?.stage
-                installing[app.id] = nil
-                let known = error as? InstallError
-                failures[app.id] = Failure(message: known?.message ?? error.localizedDescription, remedy: known?.remedy, stage: stage)
             }
-            refreshBadge()
+            installing[app.id] = nil
+            switch outcome {
+            case let .installed(version):
+                record(HistoryEntry(name: app.name, identifier: app.bundleID, from: app.displayVersion, to: version, via: update.source.label))
+                if let fresh = AppScanner.read(app.path), let i = rows.firstIndex(where: { $0.id == app.id }) {
+                    rows[i] = AppRow(app: fresh, status: .upToDate(latest: version), trace: rows[i].trace + ["Installed \(version)"])
+                }
+                saveResults()
+            case let .handedOff(message):
+                notices[app.id] = message
+                watchForOutsideInstall(of: app)
+            }
+        } catch {
+            let stage = installing[app.id]?.stage
+            installing[app.id] = nil
+            let known = error as? InstallError
+            failures[app.id] = Failure(message: known?.message ?? error.localizedDescription, remedy: known?.remedy, stage: stage)
         }
+        refreshBadge()
     }
 
     func upgrade(_ package: PackageUpdate) {
+        Task { await performUpgrade(package) }
+    }
+
+    private func performUpgrade(_ package: PackageUpdate) async {
         guard installing[package.id] == nil else { return }
         failures[package.id] = nil
         installing[package.id] = InstallState(stage: "Upgrading", fraction: nil)
-        Task {
-            do {
-                try await PackageScanner.upgrade(package)
-                packages.removeAll { $0.id == package.id }
-                saveResults()
-                record(HistoryEntry(name: package.name, identifier: package.id, from: package.installed, to: package.latest, via: package.manager.label))
-            } catch {
-                failures[package.id] = Failure(message: error.localizedDescription)
-            }
-            installing[package.id] = nil
-            refreshBadge()
+        do {
+            try await PackageScanner.upgrade(package)
+            packages.removeAll { $0.id == package.id }
+            saveResults()
+            record(HistoryEntry(name: package.name, identifier: package.id, from: package.installed, to: package.latest, via: package.manager.label))
+        } catch {
+            failures[package.id] = Failure(message: error.localizedDescription)
         }
+        installing[package.id] = nil
+        refreshBadge()
+    }
+
+    /// What Update All would install for a scope: the toolbar, menus and their disabled states share it.
+    func pendingIDs(_ scope: UpdateAllScope? = nil) -> [String] {
+        let scope = scope ?? updateAllScope
+        let apps = scope == .packages ? [] : updates.filter { installing[$0.id] == nil }.map(\.id)
+        let pkgs = scope == .applications || !checkPackages ? [] : visiblePackages.filter { installing[$0.id] == nil }.map(\.id)
+        return apps + pkgs
     }
 
     /// Installs one at a time: parallel swaps and package managers sharing locks don't mix.
+    /// There is one queue; asking again adds to it instead of starting a second one.
     func updateAll(_ scope: UpdateAllScope? = nil) {
-        let scope = scope ?? updateAllScope
-        let apps = scope == .packages ? [] : updates.filter { installing[$0.id] == nil }
-        let pkgs = scope == .applications || !checkPackages ? [] : visiblePackages.filter { installing[$0.id] == nil }
-        queue = apps.map(\.id) + pkgs.map(\.id)
+        enqueue(pendingIDs(scope))
+    }
+
+    func enqueue(_ ids: [String]) {
+        queue.append(contentsOf: ids.filter { !queue.contains($0) })
+        guard !queueRunning, !queue.isEmpty else { return }
+        queueRunning = true
         Task {
-            for row in apps {
-                guard queue.contains(row.id) else { continue }
-                install(row)
-                while installing[row.id] != nil { try? await Task.sleep(nanoseconds: 300_000_000) }
-                queue.removeAll { $0 == row.id }
+            var done = 0, failed = 0
+            while let id = queue.first {
+                if let row = rows.first(where: { $0.id == id }), row.status.update != nil {
+                    await performInstall(row)
+                } else if let package = packages.first(where: { $0.id == id }) {
+                    await performUpgrade(package)
+                }
+                if failures[id] != nil { failed += 1 } else { done += 1 }
+                queue.removeAll { $0 == id }
             }
-            for package in pkgs {
-                guard queue.contains(package.id) else { continue }
-                upgrade(package)
-                while installing[package.id] != nil { try? await Task.sleep(nanoseconds: 300_000_000) }
-                queue.removeAll { $0 == package.id }
-            }
-            queue = []
+            queueRunning = false
+            if done + failed > 1 { announceBatch(done: done, failed: failed) }
         }
     }
 
@@ -489,7 +522,19 @@ final class AppModel {
 
     // MARK: Notifications
 
-    private func requestNotificationPermission() {
+    /// After an Update All of several items, one line on how it went, so failures aren't missed.
+    private func announceBatch(done: Int, failed: Int) {
+        batchSummary = failed == 0
+            ? "Updated \(done) \(done == 1 ? "item" : "items")."
+            : "Updated \(done) of \(done + failed). \(failed) \(failed == 1 ? "needs" : "need") attention."
+        guard notificationsEnabled, !NSApp.isActive, Bundle.main.bundleIdentifier != nil else { return }
+        let content = UNMutableNotificationContent()
+        content.title = failed == 0 ? "Updates installed" : "Some updates didn't install"
+        content.body = batchSummary ?? ""
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "batch-\(UUID())", content: content, trigger: nil))
+    }
+
+    func requestNotificationPermission() {
         guard Bundle.main.bundleIdentifier != nil else { return }
         UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .badge]) { _, _ in }
     }
@@ -498,7 +543,9 @@ final class AppModel {
     private func announceNewUpdates() {
         guard notificationsEnabled else { return }
         let items = Announcer.items(apps: rows.map { ($0.app, $0.status) }, packages: packages, preferences: preferences)
-        Task { await Announcer.announce(items) }
+        // With the window in front the list says it all; a banner on top of it is noise.
+        let quiet = NSApp.isActive && NSApp.windows.contains { $0.isKeyWindow && $0.isVisible }
+        Task { await Announcer.announce(items, quiet: quiet) }
     }
 
     // MARK: Background agent

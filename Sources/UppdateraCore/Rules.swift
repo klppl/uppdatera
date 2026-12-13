@@ -105,7 +105,10 @@ public enum RulesStore {
         var rules = builtIn
         var problems: [String] = []
         if CommunityRules.enabled, let community = CommunityRules.cached() {
-            rules.merge(community.apps) { _, theirs in theirs }
+            // A downloaded rule may not kill a running app (unsaved work); only built-in rules and yours can.
+            var apps = community.apps
+            for id in apps.keys where apps[id]?.quit != nil { apps[id]?.quit = rules[id]?.quit }
+            rules.merge(apps) { _, theirs in theirs }
         }
         if FileManager.default.fileExists(atPath: userRulesURL.path) {
             do {
