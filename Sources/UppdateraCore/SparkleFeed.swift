@@ -22,8 +22,10 @@ public struct AppcastItem: Sendable, Hashable {
 }
 
 public enum AppcastParser {
-    public static func parse(_ data: Data) -> [AppcastItem] {
+    /// `base`: the feed's address, so relative links ("App-1.2.zip") resolve against it.
+    public static func parse(_ data: Data, base: URL? = nil) -> [AppcastItem] {
         let delegate = Delegate()
+        delegate.base = base
         let parser = XMLParser(data: data)
         parser.delegate = delegate
         parser.parse()
@@ -37,7 +39,9 @@ public enum AppcastParser {
                                       appleSilicon: Bool = isAppleSilicon) -> AppcastItem? {
         let current = AppVersion("\(osVersion.majorVersion).\(osVersion.minorVersion).\(osVersion.patchVersion)")!
         let eligible = items.filter { item in
-            if let c = item.channel, !c.isEmpty, c != channel { return false }
+            // A named channel is opt-in (betas), except names that just mean the normal release.
+            if let c = item.channel?.lowercased(), !c.isEmpty, c != channel?.lowercased(),
+               !["stable", "release", "production", "default"].contains(c) { return false }
             if let os = item.os, !os.lowercased().hasPrefix("mac") { return false }
             if let min = item.minimumSystemVersion.flatMap(AppVersion.init), current < min { return false }
             // An update this Mac can't run isn't an update: too new a macOS required, or the wrong chip.
@@ -64,6 +68,12 @@ public enum AppcastParser {
         private var current: AppcastItem?
         /// Enclosures inside <sparkle:deltas> are patches against one old build, never the full download.
         private var inDeltas = false
+        var base: URL?
+
+        private func link(_ s: String) -> URL? {
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return URL(string: trimmed, relativeTo: base)?.absoluteURL
+        }
         private var text = ""
         private static let dateFormats: [DateFormatter] = ["EEE, dd MMM yyyy HH:mm:ss Z", "EEE, d MMM yyyy HH:mm:ss Z", "yyyy-MM-dd'T'HH:mm:ssZ"].map {
             let f = DateFormatter()
@@ -79,7 +89,7 @@ public enum AppcastParser {
             guard current != nil else { return }
             if name == "sparkle:deltas" { inDeltas = true; return }
             if name == "enclosure", !inDeltas {
-                if let url = attributes["url"].flatMap({ URL(string: $0) }) {
+                if let url = attributes["url"].flatMap(link) {
                     // Some feeds carry several enclosures (delta, other OS); keep the first macOS one.
                     let os = attributes["sparkle:os"]
                     if current!.downloadURL == nil || (os?.hasPrefix("mac") ?? false) {
@@ -111,7 +121,7 @@ public enum AppcastParser {
             case "sparkle:version": current!.version = value
             case "sparkle:shortVersionString": current!.shortVersion = value
             case "sparkle:releaseNotesLink", "sparkle:fullReleaseNotesLink":
-                if current!.releaseNotesURL == nil { current!.releaseNotesURL = URL(string: value) }
+                if current!.releaseNotesURL == nil { current!.releaseNotesURL = link(value) }
             case "description": if !value.isEmpty { current!.descriptionHTML = value }
             case "sparkle:minimumSystemVersion": current!.minimumSystemVersion = value
             case "sparkle:maximumSystemVersion": current!.maximumSystemVersion = value

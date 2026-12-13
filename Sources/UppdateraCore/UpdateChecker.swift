@@ -88,10 +88,16 @@ public struct UpdateChecker: Sendable {
             }
         }
 
-        if !decided, let feed = app.sparkleFeedURL {
+        // Nothing declared in Info.plist and no rule answered: look inside the app for its own updater.
+        let discovered = !decided && app.sparkleFeedURL == nil ? Discovery.source(for: app) : nil
+        if let discovered { trace.append("Found \(discovered.label)") }
+        var discoveredFeed: URL? { if case let .sparkleFeed(url)? = discovered { url } else { nil } }
+
+        if !decided, let feed = app.sparkleFeedURL ?? discoveredFeed {
+            let label = app.sparkleFeedURL == nil ? "Sparkle feed found in the app" : "Sparkle feed"
             do {
                 let (data, _) = try await HTTP.data(feed)
-                let items = AppcastParser.parse(data)
+                let items = AppcastParser.parse(data, base: feed)
                 if let item = AppcastParser.newestEligible(items) {
                     let candidate = UpdateInfo(
                         version: item.displayVersion ?? "?", build: item.version,
@@ -99,12 +105,44 @@ public struct UpdateChecker: Sendable {
                         notes: item.descriptionHTML.map(ReleaseNotes.html) ?? item.releaseNotesURL.map(ReleaseNotes.url),
                         source: .sparkle, published: item.published)
                     consider(candidate, comparison: compare(app, short: item.shortVersion, build: item.version, basis: rule?.compare ?? .buildVersion),
-                             from: "Sparkle feed")
+                             from: label)
                 } else {
-                    trace.append("Sparkle feed: \(items.count) items, none eligible for this Mac")
+                    trace.append("\(label): \(items.count) items, none eligible for this Mac")
                 }
             } catch {
-                trace.append("Sparkle feed \(feed.host ?? "") failed: \(error.localizedDescription)")
+                trace.append("\(label) \(feed.host ?? "") failed: \(error.localizedDescription)")
+                unreachable = unreachable ?? error.localizedDescription
+            }
+        }
+
+        if !decided, case let .github(repo)? = discovered {
+            do {
+                let release = try await GitHubReleases.latest(repo: repo, assetPattern: nil, allowPrerelease: false)
+                if release.limited { trace.append("GitHub API refused (hourly limit?); read the tag from the release page, so no download link or notes") }
+                let candidate = UpdateInfo(version: release.tag.versionFromTag, downloadURL: release.assetURL,
+                                           pageURL: release.pageURL, notes: release.body.map(ReleaseNotes.markdown),
+                                           source: .github, published: release.published)
+                consider(candidate, comparison: compare(app, short: candidate.version, build: nil, basis: rule?.compare),
+                         from: "GitHub \(repo) (from the app's updater config)")
+            } catch {
+                trace.append("GitHub \(repo) failed: \(error.localizedDescription)")
+                unreachable = unreachable ?? error.localizedDescription
+            }
+        }
+
+        if !decided, case let .electronFeed(feed)? = discovered {
+            do {
+                let (data, _) = try await HTTP.data(feed)
+                if let release = Discovery.parseLatestMac(String(decoding: data, as: UTF8.self), feed: feed) {
+                    let candidate = UpdateInfo(version: release.version, downloadURL: release.downloadURL,
+                                               source: .vendor, published: release.published)
+                    consider(candidate, comparison: compare(app, short: release.version, build: nil, basis: rule?.compare),
+                             from: "\(feed.host ?? "Vendor") (from the app's updater config)")
+                } else {
+                    trace.append("\(feed.absoluteString): no version in it")
+                }
+            } catch {
+                trace.append("\(feed.host ?? "") failed: \(error.localizedDescription)")
                 unreachable = unreachable ?? error.localizedDescription
             }
         }
@@ -128,6 +166,15 @@ public struct UpdateChecker: Sendable {
                 if installedByBrew, CaskCatalogue.caskroomVersion(cask.token) == cask.version {
                     // The app's own plist can disagree (helpers, pkg installs); Homebrew's record is the truth here.
                     consider(candidate, comparison: .same, from: "Homebrew cask \(cask.token) (installed by Homebrew)")
+                } else if AppVersion(cask.marketingVersion)?.isPrerelease == true,
+                          AppVersion(app.displayVersion)?.isPrerelease != true {
+                    // Some casks track betas; someone on a stable release isn't moved onto one.
+                    trace.append("Homebrew cask \(cask.token): \(cask.marketingVersion) is a pre-release and \(app.displayVersion) isn't, so it isn't offered")
+                    // Homebrew is ahead with a beta of something newer, so this is the newest stable release.
+                    if let beta = AppVersion(cask.marketingVersion), let installed = AppVersion(app.displayVersion), installed < beta {
+                        decided = true
+                        latestSeen = app.displayVersion
+                    }
                 } else {
                     consider(candidate, comparison: compare(app, short: cask.marketingVersion, build: build, basis: rule?.compare),
                              from: "Homebrew cask \(cask.token)")
@@ -200,7 +247,7 @@ public struct UpdateChecker: Sendable {
         case .sparkle:
             guard let url = source.address().flatMap(expand) else { throw HTTP.Failure(message: "Rule has no url") }
             let (data, _) = try await HTTP.data(url)
-            guard let item = AppcastParser.newestEligible(AppcastParser.parse(data)) else { return (nil, .incomparable) }
+            guard let item = AppcastParser.newestEligible(AppcastParser.parse(data, base: url)) else { return (nil, .incomparable) }
             let candidate = UpdateInfo(version: item.displayVersion ?? "?", build: item.version, downloadURL: item.downloadURL,
                                        pageURL: item.releaseNotesURL,
                                        notes: item.descriptionHTML.map(ReleaseNotes.html) ?? item.releaseNotesURL.map(ReleaseNotes.url),

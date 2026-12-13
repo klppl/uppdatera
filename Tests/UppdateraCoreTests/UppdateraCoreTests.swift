@@ -42,6 +42,20 @@ final class AppVersionTests: XCTestCase {
 }
 
 final class AppcastTests: XCTestCase {
+    func testRelativeLinksAndStableChannel() {
+        let xml = """
+        <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
+          <item><sparkle:version>2</sparkle:version><sparkle:channel>stable</sparkle:channel>
+            <enclosure url="Tailscale-1.2-macos.zip"/></item>
+          <item><sparkle:version>3</sparkle:version><sparkle:channel>beta</sparkle:channel>
+            <enclosure url="Tailscale-1.3-macos.zip"/></item>
+        </channel></rss>
+        """
+        let items = AppcastParser.parse(Data(xml.utf8), base: URL(string: "https://pkgs.tailscale.com/stable/appcast.xml"))
+        XCTAssertEqual(items.first?.downloadURL?.absoluteString, "https://pkgs.tailscale.com/stable/Tailscale-1.2-macos.zip")
+        XCTAssertEqual(AppcastParser.newestEligible(items)?.version, "2")   // "stable" counts; "beta" doesn't
+    }
+
     func testDeltasAndHardware() {
         let xml = """
         <rss xmlns:sparkle="http://www.andymatuschak.org/xml-namespaces/sparkle"><channel>
@@ -372,5 +386,56 @@ final class RevertTests: XCTestCase {
         } catch let error as InstallError {
             XCTAssertTrue(error.message.contains("isn't Calculator"), error.message)
         } catch { XCTFail("\(error)") }
+    }
+}
+
+final class DiscoveryTests: XCTestCase {
+    func testElectronConfigs() {
+        XCTAssertEqual(Discovery.electronConfig("owner: Legcord\nrepo: Legcord\nprovider: github\nupdaterCacheDirName: x\n"),
+                       .github(repo: "Legcord/Legcord"))
+        XCTAssertEqual(Discovery.electronConfig("provider: generic\nurl: https://artifacts.bitwarden.com/desktop\n"),
+                       .electronFeed(URL(string: "https://artifacts.bitwarden.com/desktop/latest-mac.yml")!))
+        XCTAssertEqual(Discovery.electronConfig("provider: generic\nurl: https://x.test/manifest/\n"),
+                       .electronFeed(URL(string: "https://x.test/manifest/latest-mac.yml")!))
+        XCTAssertNil(Discovery.electronConfig("provider: generic\nurl: ''\n"))          // Beeper: no address
+        XCTAssertNil(Discovery.electronConfig("provider: generic\nurl: http://x.test\n")) // never plain http
+    }
+
+    func testLatestMacYml() throws {
+        let yml = """
+        version: 2025.1.3
+        files:
+          - url: Bitwarden-2025.1.3-universal-mac.zip
+            sha512: abc
+            size: 1
+          - url: Bitwarden-2025.1.3-universal.dmg
+            sha512: def
+        path: Bitwarden-2025.1.3-universal-mac.zip
+        sha512: abc
+        releaseDate: '2025-01-14T18:22:33.123Z'
+        """
+        let feed = URL(string: "https://artifacts.bitwarden.com/desktop/latest-mac.yml")!
+        let release = try XCTUnwrap(Discovery.parseLatestMac(yml, feed: feed))
+        XCTAssertEqual(release.version, "2025.1.3")
+        XCTAssertEqual(release.downloadURL?.absoluteString, "https://artifacts.bitwarden.com/desktop/Bitwarden-2025.1.3-universal-mac.zip")
+        XCTAssertNotNil(release.published)
+    }
+
+    func testFeedsInBinaryPicksStable() {
+        var blob = Data([0, 1, 2])
+        for s in ["https://pkgs.tailscale.com/release-candidate/appcast.xml", "https://pkgs.tailscale.com/stable/appcast.xml",
+                  "https://pkgs.tailscale.com/unstable/appcast.xml", "https://example.com/not-a-feed.png"] {
+            blob.append(Data(s.utf8)); blob.append(0)
+        }
+        let feeds = Discovery.feedsInBinary(blob)
+        XCTAssertEqual(feeds.count, 3)
+        XCTAssertEqual(Discovery.pickStableFeed(feeds, appleSilicon: true)?.absoluteString, "https://pkgs.tailscale.com/stable/appcast.xml")
+    }
+
+    func testFeedChoiceIsCautious() {
+        let orb = ["https://api-updates.orbstack.dev/arm64/appcast.xml?bucket="]
+        XCTAssertNotNil(Discovery.pickStableFeed(orb, appleSilicon: true))
+        XCTAssertNil(Discovery.pickStableFeed(orb, appleSilicon: false))                 // wrong chip
+        XCTAssertNil(Discovery.pickStableFeed(["https://a.test/one/appcast.xml", "https://b.test/two/appcast.xml"], appleSilicon: true))
     }
 }
