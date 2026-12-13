@@ -14,7 +14,7 @@ cask catalogue. A rule is tried before all of these. An app needs one when:
 - it offers the **wrong version** (a beta, a different numbering scheme, a stale Homebrew cask), or
 - it **updates itself** and shouldn't be touched (use `exclude`).
 
-Right-click the app in Uppdatera → **Show Check Log…** to see what every source said, or
+Right-click the app in Uppdatera → **Show Check Log** to see what every source said, or
 **Copy Diagnostics** to paste it into an issue.
 
 ## Writing one
