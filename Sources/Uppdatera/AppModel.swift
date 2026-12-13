@@ -167,7 +167,17 @@ final class AppModel {
         if notificationsEnabled, UserDefaults.standard.bool(forKey: "onboarded") { requestNotificationPermission() }
         let due = lastCheck.map { Date().timeIntervalSince($0) > (frequency.interval ?? .infinity) } ?? true
         let nothingToShow = rows.allSatisfy { $0.status == .pending }
-        if due || nothingToShow { checkNow() }
+        // Results saved by another build of Uppdatera were reached by other logic; don't act on them.
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        let newBuild = UserDefaults.standard.string(forKey: "resultsBuild") != build
+        UserDefaults.standard.set(build, forKey: "resultsBuild")
+        if due || nothingToShow || newBuild {
+            checkNow()
+        } else {
+            // Apps new or changed since the saved results start out "Checking…"; check just those.
+            let pending = rows.filter { $0.status == .pending }.map(\.app)
+            if !pending.isEmpty { Task { await recheck(pending) } }
+        }
         timer = Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.scheduledTick() }
         }

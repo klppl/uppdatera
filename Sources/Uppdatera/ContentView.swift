@@ -471,7 +471,9 @@ struct AppRowView: View {
             trailing
         }
         .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
+        // One element with a label, but no default action: pressing a row (VO-Space, or any
+        // accessibility client) must select it, never install. Update is a named action.
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityText)
         .accessibilityAction(named: "Update") { model.install(row) }
     }
@@ -668,7 +670,7 @@ struct PackageRowView: View {
             }
         }
         .padding(.vertical, 4)
-        .accessibilityElement(children: .combine)
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(package.name), \(package.manager.label), \(package.installed), update to \(package.latest) available")
         .accessibilityAction(named: "Update") { model.upgrade(package) }
         .contextMenu {
@@ -745,7 +747,7 @@ struct HistoryList: View {
                     revertControl(entry)
                 }
                 .padding(.vertical, 4)
-                .accessibilityElement(children: .combine)
+                .accessibilityElement(children: .contain)
                 .contextMenu {
                     if canRevert(entry) {
                         Button("Revert to \(entry.from)…") { model.revert(entry) }
