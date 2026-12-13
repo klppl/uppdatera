@@ -687,6 +687,39 @@ struct PackageRowView: View {
 struct HistoryList: View {
     @Environment(AppModel.self) private var model
 
+    /// Revert while the replaced copy is still in the Trash; progress or the reason otherwise.
+    private func row(for entry: HistoryEntry) -> AppRow? {
+        model.rows.first { $0.app.bundleID == entry.identifier }
+    }
+
+    /// Only the newest update of an app that's still on that version: going back further skips steps.
+    private func canRevert(_ entry: HistoryEntry) -> Bool {
+        guard entry.revertibleCopy != nil, let row = row(for: entry), row.app.displayVersion == entry.to else { return false }
+        return model.history.first { $0.identifier == entry.identifier }?.id == entry.id
+    }
+
+    @ViewBuilder private func revertControl(_ entry: HistoryEntry) -> some View {
+        let row = row(for: entry)
+        if entry.reverted == true {
+            Text("Reverted").font(.caption).foregroundStyle(.secondary)
+        } else if let row, let state = model.installing[row.id], canRevert(entry) {
+            InstallProgress(state: state)
+        } else if let row, let failure = model.failures[row.id], failure.stage == "Reverting", canRevert(entry) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
+                .help(failure.message).accessibilityLabel("Revert failed: \(failure.message)")
+            revertButton(entry)
+        } else if canRevert(entry) {
+            revertButton(entry)
+        }
+    }
+
+    private func revertButton(_ entry: HistoryEntry) -> some View {
+        Button("Revert…") { model.revert(entry) }
+            .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+            .help("Put back version \(entry.from) from the Trash. Version \(entry.to) goes to the Trash.")
+            .accessibilityLabel("Revert \(entry.name) to \(entry.from)")
+    }
+
     var body: some View {
         if model.history.isEmpty {
             ContentUnavailableView("No Updates Yet", systemImage: "clock",
@@ -709,9 +742,18 @@ struct HistoryList: View {
                             .help(entry.date.formatted(date: .complete, time: .shortened))
                         Text(entry.via).font(.caption).foregroundStyle(.secondary)
                     }
+                    revertControl(entry)
                 }
                 .padding(.vertical, 4)
                 .accessibilityElement(children: .combine)
+                .contextMenu {
+                    if canRevert(entry) {
+                        Button("Revert to \(entry.from)…") { model.revert(entry) }
+                    }
+                    if let copy = entry.revertibleCopy {
+                        Button("Show Version \(entry.from) in Finder") { NSWorkspace.shared.activateFileViewerSelecting([copy]) }
+                    }
+                }
             }
         }
     }

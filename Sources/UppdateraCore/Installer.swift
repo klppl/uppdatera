@@ -28,7 +28,8 @@ public struct InstallError: LocalizedError, Sendable {
 }
 
 public enum InstallOutcome: Sendable {
-    case installed(version: String)
+    /// `previous`: where the replaced copy went (usually the Trash), so it can be put back.
+    case installed(version: String, previous: URL? = nil)
     case handedOff(String)
 }
 
@@ -104,7 +105,40 @@ public enum Installer {
         progress(.verifying, nil)
         let checked = try await strippingDetritus(candidate, in: work)
         try await verify(checked, replacing: app)
+        let (installed, previous) = try await replace(app, with: checked, fallbackVersion: update.version,
+                                                      forceQuit: forceQuit, mayQuit: mayQuit, progress: progress)
+        return .installed(version: installed, previous: previous)
+    }
 
+    /// Puts back a copy an earlier update replaced. It must be the same app from the same
+    /// developer; the version it replaces goes to the Trash, so this can be undone too.
+    public static func revert(_ app: InstalledApp, to previous: URL, forceQuit: Bool = false, mayQuit: Bool = true,
+                              progress: @escaping Progress) async throws -> InstallOutcome {
+        progress(.verifying, nil)
+        guard FileManager.default.fileExists(atPath: previous.path) else {
+            throw InstallError("The earlier version is gone, probably because the Trash was emptied. Nothing was changed.")
+        }
+        guard let old = AppScanner.read(previous), old.bundleID == app.bundleID else {
+            throw InstallError("The copy in the Trash isn't \(app.name). Nothing was changed.")
+        }
+        let sig = try await Command.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", previous.path])
+        guard sig.succeeded else {
+            throw InstallError("The earlier version's signature is no longer valid, so Uppdatera won't put it back. Nothing was changed.")
+        }
+        let installedTeam = await teamID(of: app.path)
+        let oldTeam = await teamID(of: previous)
+        guard installedTeam == oldTeam else {
+            throw InstallError("The earlier version is signed by \(oldTeam ?? "no one"), the installed one by \(installedTeam ?? "no one"). Uppdatera won't swap them. Nothing was changed.")
+        }
+        let (installed, replaced) = try await replace(app, with: previous, fallbackVersion: old.displayVersion,
+                                                     forceQuit: forceQuit, mayQuit: mayQuit, progress: progress)
+        return .installed(version: installed, previous: replaced)
+    }
+
+    /// Stages `candidate` beside the app, quits it, swaps, reopens. Cancelling works until the
+    /// app is quit. Returns the version now installed and where the replaced copy went.
+    static func replace(_ app: InstalledApp, with checked: URL, fallbackVersion: String, forceQuit: Bool, mayQuit: Bool,
+                        progress: @escaping Progress) async throws -> (String, URL?) {
         // Stage beside the app, so the swap is on one volume and atomic.
         let parent = app.path.deletingLastPathComponent()
         removeStaleStaging(in: parent)
@@ -126,22 +160,23 @@ public enum Installer {
         let (staging, viaAdmin) = (staged, !stagedBeside)
         return try await Task {
             progress(.replacing, nil)
+            let previous: URL?
             do {
                 if viaAdmin {
-                    try await privilegedReplace(app.path, with: staging)
+                    previous = try await privilegedReplace(app.path, with: staging)
                 } else {
-                    try await swap(staging, into: app)
+                    previous = try await swap(staging, into: app)
                 }
             } catch {
                 throw await reopening(app, if: wasRunning, after: error)
             }
-            let installed = AppScanner.read(app.path)?.displayVersion ?? update.version
+            let installed = AppScanner.read(app.path)?.displayVersion ?? fallbackVersion
 
             if wasRunning {
                 progress(.relaunching, nil)
                 await relaunch(app.path)
             }
-            return InstallOutcome.installed(version: installed)
+            return (installed, previous)
         }.value
     }
 
@@ -427,7 +462,9 @@ public enum Installer {
 
     // MARK: Replace
 
-    static func swap(_ staged: URL, into app: InstalledApp) async throws {
+    /// Returns where the replaced copy ended up, nil if it couldn't be kept.
+    @discardableResult
+    static func swap(_ staged: URL, into app: InstalledApp) async throws -> URL? {
         let rc = renamex_np(staged.path, app.path.path, UInt32(RENAME_SWAP))
         if rc != 0 {
             let code = errno
@@ -436,8 +473,7 @@ public enum Installer {
                                    remedy: .openAppManagementSettings)
             }
             if code == EACCES {
-                try await privilegedReplace(app.path, with: staged)
-                return
+                return try await privilegedReplace(app.path, with: staged)
             }
             throw InstallError("The app couldn't be replaced (\(String(cString: strerror(code)))). Nothing was changed.")
         }
@@ -445,7 +481,11 @@ public enum Installer {
         let fm = FileManager.default
         let old = staged.deletingLastPathComponent().appendingPathComponent("\(app.name) \(app.displayVersion).app")
         let previous = (try? fm.moveItem(at: staged, to: old)) != nil ? old : staged
-        if (try? fm.trashItem(at: previous, resultingItemURL: nil)) == nil {
+        var kept: URL?
+        var trashed: NSURL?
+        if (try? fm.trashItem(at: previous, resultingItemURL: &trashed)) != nil {
+            kept = trashed as URL?
+        } else {
             // No Trash on this volume: keep it where you can find it instead.
             let keep = Storage.directory.appendingPathComponent("Previous Versions", isDirectory: true)
             try? fm.createDirectory(at: keep, withIntermediateDirectories: true)
@@ -453,17 +493,22 @@ public enum Installer {
             if fm.fileExists(atPath: dest.path) {
                 dest = keep.appendingPathComponent("\(app.name) \(app.displayVersion) \(Int(Date().timeIntervalSince1970)).app")
             }
-            if (try? fm.moveItem(at: previous, to: dest)) == nil {
+            if (try? fm.moveItem(at: previous, to: dest)) != nil {
+                kept = dest
+            } else {
                 // Last resort: beside the app, so the staging cleanup can't delete it.
-                try? fm.moveItem(at: previous, to: app.path.deletingLastPathComponent().appendingPathComponent(old.lastPathComponent))
+                let beside = app.path.deletingLastPathComponent().appendingPathComponent(old.lastPathComponent)
+                if (try? fm.moveItem(at: previous, to: beside)) != nil { kept = beside }
             }
         }
         _ = try? await Command.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
                                    ["-f", app.path.path])
+        return kept
     }
 
     /// For apps owned by another account: one admin prompt, no resident root helper.
-    static func privilegedReplace(_ target: URL, with staged: URL) async throws {
+    @discardableResult
+    static func privilegedReplace(_ target: URL, with staged: URL) async throws -> URL {
         let trash = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")
         let oldName = target.deletingPathExtension().lastPathComponent + " (replaced by Uppdatera \(Int(Date().timeIntervalSince1970))).app"
         let owner = (try? FileManager.default.attributesOfItem(atPath: target.path)[.ownerAccountName] as? String) ?? "root"
@@ -487,6 +532,7 @@ public enum Installer {
             let detail = r.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw InstallError("The app couldn't be replaced with administrator rights. Nothing was changed.\(detail.isEmpty ? "" : " (\(detail))")")
         }
+        return old
     }
 
     // MARK: App Store

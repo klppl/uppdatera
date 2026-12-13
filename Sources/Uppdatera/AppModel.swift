@@ -465,8 +465,9 @@ final class AppModel {
             }
             installing[app.id] = nil
             switch outcome {
-            case let .installed(version):
-                record(HistoryEntry(name: app.name, identifier: app.bundleID, from: app.displayVersion, to: version, via: update.source.label))
+            case let .installed(version, previous):
+                record(HistoryEntry(name: app.name, identifier: app.bundleID, from: app.displayVersion, to: version, via: update.source.label,
+                                    previousPath: previous?.path, appPath: app.path.path))
                 if let fresh = AppScanner.read(app.path), let i = rows.firstIndex(where: { $0.id == app.id }) {
                     rows[i] = AppRow(app: fresh, status: .upToDate(latest: version), trace: rows[i].trace + ["Installed \(version)"])
                 }
@@ -532,6 +533,65 @@ final class AppModel {
     }
 
     /// Asks once, before anything starts, whether open apps may be quit. Returns what to queue.
+    // MARK: Revert
+
+    /// Puts back the copy an update replaced, after one question that also covers quitting the app.
+    /// The newer version goes to the Trash and is skipped, so it isn't offered straight back.
+    func revert(_ entry: HistoryEntry) {
+        guard let previous = entry.revertibleCopy,
+              let row = rows.first(where: { $0.app.bundleID == entry.identifier && (entry.appPath == nil || $0.app.path.path == entry.appPath) })
+                ?? rows.first(where: { $0.app.bundleID == entry.identifier }),
+              installing[row.id] == nil, !queue.contains(row.id) else { return }
+        Task {
+            let app = row.app
+            let open = await Installer.isRunning(app)
+            let alert = NSAlert()
+            alert.messageText = "Go back to \(entry.name) \(entry.from)?"
+            alert.informativeText = "Version \(app.displayVersion) goes to the Trash and Uppdatera skips it, so it won't be offered again until something newer comes out."
+                + (open ? " \(entry.name) is open: Uppdatera quits it first and reopens it afterwards." : "")
+            alert.addButton(withTitle: open ? "Quit and Revert" : "Revert")
+            alert.addButton(withTitle: "Cancel")
+            let response: NSApplication.ModalResponse
+            if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+                response = await alert.beginSheetModal(for: window)
+            } else {
+                response = alert.runModal()
+            }
+            guard response == .alertFirstButtonReturn, installing[row.id] == nil else { return }
+
+            failures[row.id] = nil
+            notices[row.id] = nil
+            let token = UUID()
+            installing[row.id] = InstallState(stage: "Reverting", fraction: nil, token: token)
+            let force = RulesStore.load().rules[app.bundleID]?.quit == "force"
+            do {
+                let outcome = try await Installer.revert(app, to: previous, forceQuit: force, mayQuit: true) { stage, _ in
+                    Task { @MainActor in
+                        guard self.installing[app.id]?.token == token else { return }
+                        self.installing[app.id] = InstallState(stage: stage.rawValue, fraction: nil, token: token)
+                    }
+                }
+                installing[row.id] = nil
+                guard case let .installed(version, replaced) = outcome else { return }
+                if let i = history.firstIndex(where: { $0.id == entry.id }) { history[i].reverted = true }
+                record(HistoryEntry(name: app.name, identifier: app.bundleID, from: app.displayVersion, to: version, via: "Reverted",
+                                    previousPath: replaced?.path, appPath: app.path.path))
+                updatePreference(app.bundleID) { $0.skippedVersion = app.displayVersion }
+                if let fresh = AppScanner.read(app.path), let i = rows.firstIndex(where: { $0.id == app.id }) {
+                    rows[i] = AppRow(app: fresh, status: .pending, trace: rows[i].trace + ["Reverted to \(version)"])
+                    let fresh = rows[i].app
+                    Task { await recheck([fresh]) }
+                }
+                saveResults()
+            } catch {
+                installing[row.id] = nil
+                let known = error as? InstallError
+                failures[row.id] = Failure(message: known?.message ?? error.localizedDescription, remedy: known?.remedy, stage: "Reverting")
+            }
+            refreshBadge()
+        }
+    }
+
     private func askAboutOpenApps(_ ids: [String]) async -> [String] {
         var open: [AppRow] = []
         for id in ids {

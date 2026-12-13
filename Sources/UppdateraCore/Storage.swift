@@ -64,14 +64,29 @@ public struct HistoryEntry: Codable, Sendable, Hashable, Identifiable {
     public var to: String
     public var date: Date
     public var via: String
+    /// Where the replaced copy went (usually the Trash), for Revert. Optional so older history still reads.
+    public var previousPath: String?
+    /// The app's own location, so Revert finds it even after a rename elsewhere.
+    public var appPath: String?
+    /// Set once this update was undone, so it isn't offered twice.
+    public var reverted: Bool?
 
-    public init(name: String, identifier: String, from: String, to: String, date: Date = Date(), via: String) {
+    public init(name: String, identifier: String, from: String, to: String, date: Date = Date(), via: String,
+                previousPath: String? = nil, appPath: String? = nil) {
         self.name = name
         self.identifier = identifier
         self.from = from
         self.to = to
         self.date = date
         self.via = via
+        self.previousPath = previousPath
+        self.appPath = appPath
+    }
+
+    /// The earlier copy, when it's still there to put back.
+    public var revertibleCopy: URL? {
+        guard reverted != true, let previousPath, FileManager.default.fileExists(atPath: previousPath) else { return nil }
+        return URL(fileURLWithPath: previousPath)
     }
 }
 

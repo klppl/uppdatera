@@ -344,3 +344,33 @@ final class InstallSafetyTests: XCTestCase {
         }
     }
 }
+
+final class RevertTests: XCTestCase {
+    let app = InstalledApp(path: URL(fileURLWithPath: "/System/Applications/Calculator.app"), name: "Calculator",
+                           bundleID: "com.apple.calculator", shortVersion: "11.0", buildVersion: "1",
+                           sparkleFeedURL: nil, isAppStore: false, isSetapp: false)
+
+    func testOlderHistoryStillReads() throws {
+        let json = #"[{"id":"6F9619FF-8B86-D011-B42D-00C04FC964FF","name":"A","identifier":"a","from":"1","to":"2","date":0,"via":"Sparkle"}]"#
+        let entries = try JSONDecoder().decode([HistoryEntry].self, from: Data(json.utf8))
+        XCTAssertNil(entries.first?.revertibleCopy)
+    }
+
+    func testRevertRefusesAMissingCopy() async {
+        do {
+            _ = try await Installer.revert(app, to: URL(fileURLWithPath: "/nonexistent/Calculator.app")) { _, _ in }
+            XCTFail("Should refuse")
+        } catch let error as InstallError {
+            XCTAssertTrue(error.message.contains("gone"), error.message)
+        } catch { XCTFail("\(error)") }
+    }
+
+    func testRevertRefusesAnotherApp() async {
+        do {
+            _ = try await Installer.revert(app, to: URL(fileURLWithPath: "/System/Applications/TextEdit.app")) { _, _ in }
+            XCTFail("Should refuse")
+        } catch let error as InstallError {
+            XCTAssertTrue(error.message.contains("isn't Calculator"), error.message)
+        } catch { XCTFail("\(error)") }
+    }
+}
