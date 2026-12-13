@@ -309,3 +309,38 @@ final class RulesFileTests: XCTestCase {
         XCTAssertTrue(issues.contains { $0.contains("p.q") && $0.contains("regular expression") })
     }
 }
+
+final class InstallSafetyTests: XCTestCase {
+    /// Cancelling an install must stop the download or tool it's waiting on, not leave it running.
+    func testCancellingStopsTheCommand() async throws {
+        let started = Date()
+        let task = Task { try await Command.run("/bin/sleep", ["30"]) }
+        try await Task.sleep(nanoseconds: 300_000_000)
+        task.cancel()
+        do {
+            _ = try await task.value
+            XCTFail("A cancelled command should throw")
+        } catch is CancellationError {}
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
+    /// Installer.app runs packages with admin rights: an unsigned one is never opened.
+    func testUnsignedPackageIsRefused() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("uppdatera-test-\(UUID().uuidString)")
+        let root = dir.appendingPathComponent("root")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try Data("x".utf8).write(to: root.appendingPathComponent("file"))
+        let pkg = dir.appendingPathComponent("Test.pkg")
+        let r = try await Command.run("/usr/bin/pkgbuild", ["--root", root.path, "--identifier", "test.uppdatera", "--version", "1", "--install-location", "/tmp/uppdatera-test", pkg.path])
+        try XCTSkipUnless(r.succeeded, "pkgbuild unavailable")
+        let app = InstalledApp(path: URL(fileURLWithPath: "/Applications/Nothing.app"), name: "Nothing", bundleID: "test.nothing",
+                               shortVersion: "1.0", buildVersion: "1", sparkleFeedURL: nil, isAppStore: false, isSetapp: false)
+        do {
+            try await Installer.verifyPackage(pkg, replacing: app)
+            XCTFail("An unsigned package must be refused")
+        } catch let error as InstallError {
+            XCTAssertTrue(error.message.contains("isn't signed"), error.message)
+        }
+    }
+}

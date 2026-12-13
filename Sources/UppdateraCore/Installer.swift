@@ -37,25 +37,32 @@ public enum InstallOutcome: Sendable {
 public enum Installer {
     public typealias Progress = @Sendable (InstallStage, Double?) -> Void
 
-    public static func install(_ app: InstalledApp, update: UpdateInfo, forceQuit: Bool = false,
+    /// `mayQuit`: the user agreed to quit the app if it's open. When false and the app is open,
+    /// the install stops before changing anything. Cancelling works up to the moment the app is
+    /// quit; from there on the install finishes, so an app is never left half replaced.
+    public static func install(_ app: InstalledApp, update: UpdateInfo, forceQuit: Bool = false, mayQuit: Bool = true,
                                progress: @escaping Progress) async throws -> InstallOutcome {
         if update.source == .appStore || app.isAppStore {
             return try await appStoreUpdate(app, update: update, progress: progress)
         }
         if let token = update.caskToken {
+            try Task.checkCancellation()
             progress(.quitting, nil)
-            let wasRunning = try await quit(app, force: forceQuit)
-            let outcome: InstallOutcome
-            do {
-                outcome = try await brewUpgradeCask(token, app: app, progress: progress)
-            } catch {
-                throw await reopening(app, if: wasRunning, after: error)
-            }
-            if wasRunning {
-                progress(.relaunching, nil)
-                await relaunch(app.path)
-            }
-            return outcome
+            let wasRunning = try await quit(app, force: forceQuit, mayQuit: mayQuit)
+            // Past here, no cancelling: a killed brew can leave the cask half upgraded.
+            return try await Task {
+                let outcome: InstallOutcome
+                do {
+                    outcome = try await brewUpgradeCask(token, app: app, update: update, progress: progress)
+                } catch {
+                    throw await reopening(app, if: wasRunning, after: error)
+                }
+                if wasRunning {
+                    progress(.relaunching, nil)
+                    await relaunch(app.path)
+                }
+                return outcome
+            }.value
         }
         guard let downloadURL = update.downloadURL else {
             throw InstallError("There is no download address for this update.", remedy: update.pageURL.map(InstallError.Remedy.openPage))
@@ -82,6 +89,8 @@ public enum Installer {
                     kept = downloads.appendingPathComponent("\(file.deletingPathExtension().lastPathComponent) \(n).\(file.pathExtension)")
                     n += 1
                 }
+                // Installer.app runs it with admin rights, so it gets the same scrutiny as an app.
+                try await verifyPackage(file, replacing: app)
                 do { try FileManager.default.copyItem(at: file, to: kept) } catch {
                     throw InstallError("The installer package couldn't be saved to Downloads: \(error.localizedDescription)")
                 }
@@ -109,26 +118,31 @@ public enum Installer {
         }
         defer { if stagedBeside { try? FileManager.default.removeItem(at: stagingDir) } }
 
+        try Task.checkCancellation()
         progress(.quitting, nil)
-        let wasRunning = try await quit(app, force: forceQuit)
+        let wasRunning = try await quit(app, force: forceQuit, mayQuit: mayQuit)
 
-        progress(.replacing, nil)
-        do {
-            if stagedBeside {
-                try await swap(staged, into: app)
-            } else {
-                try await privilegedReplace(app.path, with: staged)
+        // The point of no return: a new, uncancellable task, so the swap always finishes.
+        let (staging, viaAdmin) = (staged, !stagedBeside)
+        return try await Task {
+            progress(.replacing, nil)
+            do {
+                if viaAdmin {
+                    try await privilegedReplace(app.path, with: staging)
+                } else {
+                    try await swap(staging, into: app)
+                }
+            } catch {
+                throw await reopening(app, if: wasRunning, after: error)
             }
-        } catch {
-            throw await reopening(app, if: wasRunning, after: error)
-        }
-        let installed = AppScanner.read(app.path)?.displayVersion ?? update.version
+            let installed = AppScanner.read(app.path)?.displayVersion ?? update.version
 
-        if wasRunning {
-            progress(.relaunching, nil)
-            await relaunch(app.path)
-        }
-        return .installed(version: installed)
+            if wasRunning {
+                progress(.relaunching, nil)
+                await relaunch(app.path)
+            }
+            return InstallOutcome.installed(version: installed)
+        }.value
     }
 
     /// Staging folders left by an install that was killed part-way. Only ours, and only old ones.
@@ -340,6 +354,31 @@ public enum Installer {
         }
     }
 
+    /// An installer package must be signed with a Developer ID Installer certificate, notarized,
+    /// and from the same team as the installed app, before Installer.app is asked to run it.
+    static func verifyPackage(_ pkg: URL, replacing app: InstalledApp) async throws {
+        let sig = try await Command.run("/usr/sbin/pkgutil", ["--check-signature", pkg.path])
+        let text = sig.stdout + sig.stderr
+        guard sig.succeeded, text.contains("signed by a developer certificate issued by Apple") || text.contains("Signed with a trusted timestamp")
+                || text.contains("Developer ID Installer") else {
+            throw InstallError("The installer package isn't signed by an identified developer, so Uppdatera won't open it.")
+        }
+        let assess = try await Command.run("/usr/sbin/spctl", ["--assess", "--type", "install", "-vv", pkg.path])
+        let verdict = assess.stderr + assess.stdout
+        guard assess.succeeded, verdict.contains("Notarized") || verdict.contains("accepted") else {
+            throw InstallError("Apple hasn't notarized the installer package, so Uppdatera won't open it.")
+        }
+        // "1. Developer ID Installer: Some Company (ABCDE12345)"
+        let packageTeam = text.split(separator: "\n").first { $0.contains("Developer ID Installer:") }
+            .flatMap { line -> String? in
+                guard let open = line.lastIndex(of: "("), let close = line.lastIndex(of: ")"), open < close else { return nil }
+                return String(line[line.index(after: open)..<close])
+            }
+        if let installedTeam = await teamID(of: app.path), let packageTeam, packageTeam != installedTeam {
+            throw InstallError("The installer package is signed by team \(packageTeam), but the installed app is signed by \(installedTeam). Uppdatera won't open it.")
+        }
+    }
+
     // MARK: Quit / relaunch
 
     @MainActor
@@ -348,19 +387,28 @@ public enum Installer {
             .filter { $0.bundleURL?.standardizedFileURL == app.path.standardizedFileURL }
     }
 
-    static func quit(_ app: InstalledApp, force: Bool) async throws -> Bool {
+    /// Whether the app is open now, so the caller can ask before an install quits it.
+    public static func isRunning(_ app: InstalledApp) async -> Bool {
+        await MainActor.run { !runningCopies(of: app).isEmpty }
+    }
+
+    static func quit(_ app: InstalledApp, force: Bool, mayQuit: Bool = true) async throws -> Bool {
         let running = await MainActor.run { runningCopies(of: app) }
         guard !running.isEmpty else { return false }
+        guard mayQuit else {
+            throw InstallError("\(app.name) is open. Quit it, then update again. Nothing was changed.")
+        }
         await MainActor.run {
             for copy in running {
                 if force { copy.forceTerminate() } else { copy.terminate() }
             }
         }
-        for _ in 0..<40 {
-            try await Task.sleep(nanoseconds: 250_000_000)
+        // 30 seconds: long enough to answer a "Save changes?" dialog.
+        for _ in 0..<120 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
             if await MainActor.run(body: { runningCopies(of: app).isEmpty }) { return true }
         }
-        throw InstallError("\(app.name) didn't quit. Save your work, quit it, and try again.")
+        throw InstallError("\(app.name) didn't quit, perhaps because it's waiting for you to save something. Quit it yourself, then update again. Nothing was changed.")
     }
 
     /// An update that failed after quitting the app must not leave it closed.
@@ -393,11 +441,22 @@ public enum Installer {
             }
             throw InstallError("The app couldn't be replaced (\(String(cString: strerror(code)))). Nothing was changed.")
         }
-        // `staged` now holds the old version. Trash it so it can be put back.
+        // `staged` now holds the old version. Trash it so it can be put back; never delete it outright.
+        let fm = FileManager.default
         let old = staged.deletingLastPathComponent().appendingPathComponent("\(app.name) \(app.displayVersion).app")
-        try? FileManager.default.moveItem(at: staged, to: old)
-        if (try? FileManager.default.trashItem(at: old, resultingItemURL: nil)) == nil {
-            try? FileManager.default.removeItem(at: old)
+        let previous = (try? fm.moveItem(at: staged, to: old)) != nil ? old : staged
+        if (try? fm.trashItem(at: previous, resultingItemURL: nil)) == nil {
+            // No Trash on this volume: keep it where you can find it instead.
+            let keep = Storage.directory.appendingPathComponent("Previous Versions", isDirectory: true)
+            try? fm.createDirectory(at: keep, withIntermediateDirectories: true)
+            var dest = keep.appendingPathComponent(old.lastPathComponent)
+            if fm.fileExists(atPath: dest.path) {
+                dest = keep.appendingPathComponent("\(app.name) \(app.displayVersion) \(Int(Date().timeIntervalSince1970)).app")
+            }
+            if (try? fm.moveItem(at: previous, to: dest)) == nil {
+                // Last resort: beside the app, so the staging cleanup can't delete it.
+                try? fm.moveItem(at: previous, to: app.path.deletingLastPathComponent().appendingPathComponent(old.lastPathComponent))
+            }
         }
         _ = try? await Command.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
                                    ["-f", app.path.path])
@@ -456,14 +515,18 @@ public enum Installer {
 
     // MARK: Homebrew casks
 
-    static func brewUpgradeCask(_ token: String, app: InstalledApp, progress: @escaping Progress) async throws -> InstallOutcome {
+    static func brewUpgradeCask(_ token: String, app: InstalledApp, update: UpdateInfo, progress: @escaping Progress) async throws -> InstallOutcome {
         progress(.brew, nil)
         let r = try await Command.shell("brew upgrade --cask --greedy \(Command.quote(token))", timeout: 1800)
         guard r.succeeded else {
             let detail = r.stderr.split(separator: "\n").suffix(4).joined(separator: "\n")
             throw InstallError("Homebrew couldn't upgrade \(token):\n\(detail)")
         }
-        return .installed(version: AppScanner.read(app.path)?.displayVersion ?? "")
+        // Never an empty version in History: the app, then Homebrew's record, then what was offered.
+        let installed = AppScanner.read(app.path)?.displayVersion
+            ?? CaskCatalogue.caskroomVersion(token).flatMap { $0.split(separator: ",").first.map(String.init) }
+            ?? update.version
+        return .installed(version: installed.isEmpty ? update.version : installed)
     }
 }
 

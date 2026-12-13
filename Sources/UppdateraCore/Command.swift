@@ -25,8 +25,41 @@ public enum Command {
         return (extra + [existing]).joined(separator: ":")
     }()
 
+    /// Lets a cancelled task stop the process it started.
+    private final class Running: @unchecked Sendable {
+        private let lock = NSLock()
+        private var process: Process?
+        private var cancelled = false
+
+        func attach(_ p: Process) {
+            lock.lock(); defer { lock.unlock() }
+            process = p
+            if cancelled, p.isRunning { p.terminate() }
+        }
+
+        func cancel() {
+            lock.lock(); defer { lock.unlock() }
+            cancelled = true
+            if let process, process.isRunning { process.terminate() }
+        }
+    }
+
+    /// Cancelling the calling task terminates the process. Callers past a point of no return
+    /// (replacing an app) must run it in a task that can't be cancelled.
     public static func run(_ executable: String, _ arguments: [String], input: String? = nil,
                            timeout: TimeInterval = 600) async throws -> CommandResult {
+        let running = Running()
+        let result = try await withTaskCancellationHandler {
+            try await launch(executable, arguments, input: input, timeout: timeout, running: running)
+        } onCancel: {
+            running.cancel()
+        }
+        try Task.checkCancellation()
+        return result
+    }
+
+    private static func launch(_ executable: String, _ arguments: [String], input: String?,
+                               timeout: TimeInterval, running: Running) async throws -> CommandResult {
         try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
                 let process = Process()
@@ -49,6 +82,7 @@ public enum Command {
                     continuation.resume(throwing: CommandError(message: "Could not run \(executable): \(error.localizedDescription)"))
                     return
                 }
+                running.attach(process)
                 if let input {
                     inPipe.fileHandleForWriting.write(Data(input.utf8))
                     try? inPipe.fileHandleForWriting.close()

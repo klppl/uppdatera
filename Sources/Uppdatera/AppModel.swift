@@ -102,6 +102,10 @@ final class AppModel {
     var uninstallFor: AppRow?
     var queue: [String] = []
     private var queueRunning = false
+    /// Apps the user agreed may be quit for their update, if they're open when it starts.
+    private var mayQuit: Set<String> = []
+    /// Each running install, so it can be cancelled before the app is touched.
+    private var installTasks: [String: Task<Void, Never>] = [:]
     /// How the last Update All went; shown until dismissed.
     var batchSummary: String?
 
@@ -413,9 +417,24 @@ final class AppModel {
 
     // MARK: Installing
 
+    /// Every install goes through the queue: one at a time, and open apps are asked about first.
     func install(_ row: AppRow) {
-        Task { await performInstall(row) }
+        enqueue([row.id])
     }
+
+    /// Stops an install that hasn't touched the app yet. Later stages finish on their own.
+    func cancelInstall(_ id: String) {
+        installTasks[id]?.cancel()
+        queue.removeAll { $0 == id }
+    }
+
+    static let cancelledNotice = "Cancelled. Nothing was changed."
+
+    /// Stages where stopping is still safe: nothing on disk has changed and the app is still open.
+    static let cancellableStages: Set<String> = [
+        "Starting", InstallStage.downloading.rawValue, InstallStage.unpacking.rawValue,
+        InstallStage.verifying.rawValue, InstallStage.appStore.rawValue,
+    ]
 
     private func performInstall(_ row: AppRow) async {
         guard let update = row.status.update, installing[row.id] == nil else { return }
@@ -423,10 +442,18 @@ final class AppModel {
         notices[row.id] = nil
         let token = UUID()
         installing[row.id] = InstallState(stage: "Starting", fraction: nil, token: token)
+        let task = Task { await runInstall(row, update: update, token: token) }
+        installTasks[row.id] = task
+        await task.value
+        installTasks[row.id] = nil
+    }
+
+    private func runInstall(_ row: AppRow, update: UpdateInfo, token: UUID) async {
         let app = row.app
         let force = RulesStore.load().rules[app.bundleID]?.quit == "force"
+        let allowedToQuit = mayQuit.remove(app.id) != nil
         do {
-            let outcome = try await Installer.install(app, update: update, forceQuit: force) { stage, fraction in
+            let outcome = try await Installer.install(app, update: update, forceQuit: force, mayQuit: allowedToQuit) { stage, fraction in
                 Task { @MainActor in
                     guard self.installing[app.id]?.token == token else { return }
                     let next = InstallState(stage: stage.rawValue, fraction: fraction, token: token)
@@ -448,6 +475,9 @@ final class AppModel {
                 notices[app.id] = message
                 watchForOutsideInstall(of: app)
             }
+        } catch is CancellationError {
+            installing[app.id] = nil
+            notices[app.id] = Self.cancelledNotice
         } catch {
             let stage = installing[app.id]?.stage
             installing[app.id] = nil
@@ -458,7 +488,7 @@ final class AppModel {
     }
 
     func upgrade(_ package: PackageUpdate) {
-        Task { await performUpgrade(package) }
+        enqueue([package.id])
     }
 
     private func performUpgrade(_ package: PackageUpdate) async {
@@ -492,7 +522,67 @@ final class AppModel {
     }
 
     func enqueue(_ ids: [String]) {
-        queue.append(contentsOf: ids.filter { !queue.contains($0) })
+        let fresh = ids.filter { !queue.contains($0) && installing[$0] == nil }
+        guard !fresh.isEmpty else { return }
+        Task {
+            let approved = await askAboutOpenApps(fresh)
+            queue.append(contentsOf: approved.filter { !queue.contains($0) })
+            runQueue()
+        }
+    }
+
+    /// Asks once, before anything starts, whether open apps may be quit. Returns what to queue.
+    private func askAboutOpenApps(_ ids: [String]) async -> [String] {
+        var open: [AppRow] = []
+        for id in ids {
+            guard let row = rows.first(where: { $0.id == id }), let update = row.status.update,
+                  // The App Store and Installer.app handle open apps themselves.
+                  update.source != .appStore, !row.app.isAppStore else { continue }
+            if await Installer.isRunning(row.app) { open.append(row) }
+        }
+        guard !open.isEmpty else { return ids }
+        let openIDs = Set(open.map(\.id))
+        if UserDefaults.standard.bool(forKey: "quitWithoutAsking") {
+            mayQuit.formUnion(openIDs)
+            return ids
+        }
+
+        let rules = RulesStore.load().rules
+        let forced = open.filter { rules[$0.app.bundleID]?.quit == "force" }
+        let names = open.map(\.app.name)
+        let list = names.count <= 3 ? ListFormatter.localizedString(byJoining: names)
+            : ListFormatter.localizedString(byJoining: Array(names.prefix(2)) + ["\(names.count - 2) more"])
+        let alert = NSAlert()
+        alert.messageText = open.count == 1 ? "\(names[0]) is open" : "\(open.count) apps are open"
+        alert.informativeText = "To update \(list), Uppdatera quits \(open.count == 1 ? "it" : "them") and reopens \(open.count == 1 ? "it" : "them") afterwards. "
+            + (forced.isEmpty ? "Each app asks you to save any unsaved work first."
+               : "\(ListFormatter.localizedString(byJoining: forced.map(\.app.name))) can't be asked nicely and will be force quit: save your work first.")
+        alert.addButton(withTitle: open.count == 1 ? "Quit and Update" : "Quit and Update All")
+        alert.addButton(withTitle: "Cancel")
+        if ids.count > open.count { alert.addButton(withTitle: "Skip Open Apps") }
+        alert.showsSuppressionButton = forced.isEmpty
+        alert.suppressionButton?.title = "Don't ask again"
+
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.keyWindow ?? NSApp.mainWindow {
+            response = await alert.beginSheetModal(for: window)
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+            response = alert.runModal()
+        }
+        switch response {
+        case .alertFirstButtonReturn:
+            if alert.suppressionButton?.state == .on { UserDefaults.standard.set(true, forKey: "quitWithoutAsking") }
+            mayQuit.formUnion(openIDs)
+            return ids
+        case .alertThirdButtonReturn:
+            return ids.filter { !openIDs.contains($0) }
+        default:
+            return []
+        }
+    }
+
+    private func runQueue() {
         guard !queueRunning, !queue.isEmpty else { return }
         queueRunning = true
         Task {
@@ -503,8 +593,9 @@ final class AppModel {
                 } else if let package = packages.first(where: { $0.id == id }) {
                     await performUpgrade(package)
                 }
-                if failures[id] != nil { failed += 1 } else { done += 1 }
+                if failures[id] != nil { failed += 1 } else if notices[id] != Self.cancelledNotice { done += 1 }
                 queue.removeAll { $0 == id }
+                mayQuit.remove(id)
             }
             queueRunning = false
             if done + failed > 1 { announceBatch(done: done, failed: failed) }

@@ -391,6 +391,19 @@ func versionLine(_ from: String, _ to: String?) -> some View {
     .lineLimit(1)
 }
 
+/// "Queued", with a way to take it back out of the queue.
+struct QueuedLabel: View {
+    let remove: () -> Void
+    var body: some View {
+        HStack(spacing: 4) {
+            Text("Queued").font(.caption).foregroundStyle(.secondary)
+            Button("Remove from Queue", systemImage: "xmark.circle.fill", action: remove)
+                .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.tertiary)
+                .help("Remove from Queue")
+        }
+    }
+}
+
 /// The row's action, a native button: it stays legible on a selected row and follows Increase Contrast.
 struct UpdatePill: View {
     let title: String
@@ -478,7 +491,7 @@ struct AppRowView: View {
 
     @ViewBuilder private var trailing: some View {
         if let state = model.installing[row.id] {
-            InstallProgress(state: state)
+            InstallProgress(state: state) { model.cancelInstall(row.id) }
         } else if let failure = model.failures[row.id] {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.red)
@@ -498,7 +511,7 @@ struct AppRowView: View {
                     SourcePill(text: "Homebrew", symbol: "mug")
                 }
                 if model.queue.contains(row.id) {
-                    Text("Queued").font(.caption).foregroundStyle(.secondary)
+                    QueuedLabel { model.cancelInstall(row.id) }
                 } else {
                     UpdatePill(title: "Update", accessibilityName: row.app.name) { model.install(row) }
                         .help(update.source == .appStore || row.app.isAppStore ? "Updates through the App Store" : "Download, check its signature and install")
@@ -521,6 +534,8 @@ struct AppRowView: View {
 
 struct InstallProgress: View {
     let state: InstallState
+    /// Offered only while stopping is safe; once the app is being quit or replaced, it finishes.
+    var onCancel: (() -> Void)? = nil
     var body: some View {
         HStack(spacing: 6) {
             if let f = state.fraction, f > 0 {
@@ -530,6 +545,11 @@ struct InstallProgress: View {
                 ProgressView().controlSize(.small)
             }
             Text(state.stage).font(.caption).foregroundStyle(.secondary)
+            if let onCancel, AppModel.cancellableStages.contains(state.stage) {
+                Button("Cancel", systemImage: "xmark.circle.fill", action: onCancel)
+                    .labelStyle(.iconOnly).buttonStyle(.borderless).foregroundStyle(.secondary)
+                    .help("Stop this update. Nothing has been changed yet.")
+            }
         }
     }
 }
@@ -641,7 +661,7 @@ struct PackageRowView: View {
             } else {
                 SourcePill(text: package.manager.label, symbol: "terminal")
                 if model.queue.contains(package.id) {
-                    Text("Queued").font(.caption).foregroundStyle(.secondary)
+                    QueuedLabel { model.cancelInstall(package.id) }
                 } else {
                     UpdatePill(title: model.failures[package.id] == nil ? "Update" : "Try Again", accessibilityName: package.name) { model.upgrade(package) }
                 }

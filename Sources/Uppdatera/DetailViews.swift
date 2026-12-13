@@ -60,7 +60,7 @@ struct AppDetail: View {
 
     @ViewBuilder private var actions: some View {
         if let state = model.installing[row.id] {
-            InstallProgress(state: state)
+            InstallProgress(state: state) { model.cancelInstall(row.id) }
         } else if let update = row.status.update {
             // Same word as the row's button; the help says how it will happen.
             Button("Update") { model.install(row) }
@@ -336,6 +336,7 @@ struct WebView: NSViewRepresentable {
 
 struct SettingsView: View {
     @Environment(AppModel.self) private var model
+    @AppStorage("quitWithoutAsking") private var quitWithoutAsking = false
 
     var body: some View {
         @Bindable var model = model
@@ -359,6 +360,7 @@ struct SettingsView: View {
                 Picker("Update All installs", selection: $model.updateAllScope) {
                     ForEach(UpdateAllScope.allCases) { Text($0.label).tag($0) }
                 }
+                Toggle("Ask before quitting open apps", isOn: Binding(get: { !quitWithoutAsking }, set: { quitWithoutAsking = !$0 }))
                 Text("Uppdatera installs a download only when Apple has notarized it and it's signed by the same developer as the installed copy. The replaced version goes to the Trash.")
                     .font(.caption).foregroundStyle(.secondary)
                 Button("Open App Management Settings") { NSWorkspace.shared.open(SystemSettings.appManagement) }
